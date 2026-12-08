@@ -1,0 +1,16 @@
+[workspace]
+members = ["core", "firmware", "desktop", "ports/stm32f100", "ports/stm32f405", "ports/rp2040"]
+exclude = ["ports/rp2350"]
+default-members = ["core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = "fat"
+panic = "abort"

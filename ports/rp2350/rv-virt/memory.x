@@ -1,0 +1,13 @@
+/* QEMU virt RAM split to exercise the same ROM-to-RAM runtime init. */
+MEMORY {
+    FLASH : ORIGIN = 0x80000000, LENGTH = 8M
+    /* Leave room for QEMU's device tree near the top of guest RAM. */
+    RAM : ORIGIN = 0x80800000, LENGTH = 4M
+}
+REGION_ALIAS("REGION_TEXT", FLASH);
+REGION_ALIAS("REGION_RODATA", FLASH);
+REGION_ALIAS("REGION_DATA", RAM);
+REGION_ALIAS("REGION_BSS", RAM);
+REGION_ALIAS("REGION_HEAP", RAM);
+REGION_ALIAS("REGION_STACK", RAM);
+INCLUDE native.x

@@ -1,0 +1,25 @@
+[package]
+name = "nrios-stm32f405"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+qemu-volatile = []
+qemu-flash-protection = ["qemu-volatile"]
+qemu-modules = ["qemu-volatile"]
+protected-mpu = []
+signed-apps = ["protected-mpu", "dep:ed25519-dalek"]
+
+[dependencies]
+cortex-m = "0.7.7"
+cortex-m-rt = { version = "0.7.5", features = ["device"] }
+ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false, features = ["fast"] }
+embedded-storage = "0.3.2"
+nrios-core = { path = "../../core" }
+
+[[bin]]
+name = "nrios-stm32f405"
+path = "src/main.rs"
+test = false
+bench = false

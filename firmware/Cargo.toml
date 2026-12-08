@@ -1,0 +1,25 @@
+[package]
+name = "nrios-esp32c3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["esp32c3"]
+esp32c3 = ["esp-hal/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3"]
+esp32c6 = ["esp-hal/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-storage/esp32c6"]
+signed-apps = ["dep:ed25519-dalek"]
+
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false, features = ["fast"] }
+critical-section = "1.2"
+nrios-core = { path = "../core" }
+esp-hal = "=1.2.3"
+esp-bootloader-esp-idf = "=0.6.0"
+esp-storage = { version = "=0.10.0", features = ["embedded-storage"] }
+
+[[bin]]
+name = "nrios-esp32c3"
+path = "src/main.rs"
+test = false
+bench = false

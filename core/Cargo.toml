@@ -1,0 +1,8 @@
+[package]
+name = "nrios-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+embedded-storage = "0.3.1"
