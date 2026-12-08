@@ -313,6 +313,31 @@ def ecm_report(args):
         }
 
 
+def validate_install_target(payload, info):
+    """Reject incompatible packages locally before requesting a flash mutation.
+
+    The device remains responsible for signature verification and authorization.
+    """
+    arch, abi, slots, code_limit, stack_limit, _, _, _ = INFO.unpack(info)
+    if not slots:
+        raise ValueError("device application storage is unavailable")
+    if len(payload) > MAX_INSTALL:
+        raise ValueError("package exceeds protocol limit")
+    body = payload[68:] if payload.startswith(b"NRS2") else payload
+    if len(body) < 48 or body[:4] != b"NRA1":
+        raise ValueError("invalid application package")
+    target, required_abi, app_id, version, code_len, entry, stack, reserved = struct.unpack_from("<HHIIHHHH", body, 4)
+    if target != arch or required_abi != abi:
+        raise ValueError("package architecture or ABI does not match connected device")
+    if (not app_id or not version or reserved or code_len != len(body) - 48
+            or not 4 <= code_len <= code_limit or code_len % 4
+            or entry % (4 if arch in (8, 9) else 2) or entry + 2 > code_len
+            or not 16 <= stack <= stack_limit or stack % 16):
+        raise ValueError("package exceeds device limits or has invalid metadata")
+    if crc(body[:44]) != body[44:48] or crc(body[48:]) != body[40:44]:
+        raise ValueError("package checksum mismatch")
+
+
 def device_command(args):
     name = args.command
     if name == "ecm-report":
@@ -344,7 +369,10 @@ def device_command(args):
     else:
         payload = b""
     with connection(args) as fd:
-        data = transact(fd, OPS[name], payload, args.timeout)
+        if name == "install":
+            info = transact(fd, OPS["info"], b"", args.timeout, sequence=1)
+            validate_install_target(payload, info)
+        data = transact(fd, OPS[name], payload, args.timeout, sequence=2 if name == "install" else 1)
     if name == "info":
         arch, abi, slots, code, stack, flash, sram, registry = INFO.unpack(data)
         return {
