@@ -163,6 +163,9 @@ def verify_signed(qemu):
                 with check(nrios.DeviceStatus, "signed deployment"):
                     request(3, package)
             request(3, initial)
+            with unittest.TestCase().assertRaises(nrios.DeviceStatus) as blocked:
+                request(35, struct.pack("<IH", 1, 0))
+            assert blocked.exception.status == 13
             assert struct.unpack("<iBI", request(5, first)) == (102, 1, 101)
             assert request(3, updated) == request(3, updated)
             for package in (initial, conflicting):

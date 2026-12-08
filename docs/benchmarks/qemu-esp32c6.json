@@ -1,0 +1,31 @@
+{
+  "model": "esp32c6",
+  "simulator": "QEMU emulator version 9.2.2 (esp_develop_9.2.2_20261109)",
+  "scope": "Host-observed QEMU TCP UART latency; not hardware cycle counts.",
+  "simulator_launch_to_first_probe_ms": 1042.391,
+  "sample_count": 20,
+  "firmware_image_bytes": 4194304,
+  "native_package_bytes": 84,
+  "round_trip": {
+    "info": {
+      "median_ms": 0.427,
+      "min_ms": 0.285,
+      "max_ms": 1.103
+    },
+    "install": {
+      "median_ms": 3.949,
+      "min_ms": 3.468,
+      "max_ms": 4.833
+    },
+    "run": {
+      "median_ms": 1.408,
+      "min_ms": 1.202,
+      "max_ms": 2.008
+    },
+    "remove": {
+      "median_ms": 1.534,
+      "min_ms": 1.333,
+      "max_ms": 2.047
+    }
+  }
+}

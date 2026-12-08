@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use crate::analog::{self, PWM_HZ, Pwm};
 use esp_hal::gpio::{Flex, InputConfig, Level, OutputConfig, Pull};
 use esp_hal::peripherals::{ADC1, GPIO, GPIO3, GPIO10, LEDC};
@@ -6,6 +8,7 @@ use esp_hal::peripherals::{GPIO0, GPIO22};
 use esp_storage::FlashStorage;
 use nrios_core::gpio::{self, Config, Mode, PINS, Registry};
 use nrios_core::protocol;
+use nrios_core::resources::{ClaimError, PinLeases};
 
 pub const BASE: u32 = 0x11_4000;
 #[cfg(feature = "esp32c3")]
@@ -22,6 +25,7 @@ pub struct Modules {
     gpio3: GPIO3<'static>,
     gpio10: GPIO10<'static>,
     outputs: [bool; PINS.len()],
+    leases: PinLeases<{ PINS.len() }>,
     adc: ADC1<'static>,
     pwm: Pwm,
     #[cfg(feature = "esp32c6")]
@@ -45,6 +49,7 @@ impl Modules {
             gpio3,
             gpio10,
             outputs: [false; PINS.len()],
+            leases: PinLeases::new(PINS),
             adc,
             pwm: Pwm::new(ledc),
             #[cfg(feature = "esp32c6")]
@@ -96,12 +101,68 @@ impl Modules {
         }
     }
 
-    fn pin_is_free(&self, pin: u8) -> bool {
-        PINS.iter().position(|&id| id == pin).is_none_or(|index| {
+    fn managed(&self, pin: u8) -> bool {
+        PINS.iter().position(|&id| id == pin).is_some_and(|index| {
             self.registry
                 .as_ref()
-                .is_none_or(|r| r.configs()[index].mode == Mode::Free)
+                .is_some_and(|r| r.configs()[index].mode != Mode::Free)
         })
+    }
+
+    fn pin_is_free(&self, pin: u8) -> bool {
+        !self.managed(pin) && self.leases.owner(pin).is_none()
+    }
+
+    fn write_managed(&mut self, pin: u8, high: bool) {
+        let gpio = GPIO::regs();
+        if high {
+            gpio.out_w1ts().write(|w| unsafe { w.bits(1 << pin) });
+        } else {
+            gpio.out_w1tc().write(|w| unsafe { w.bits(1 << pin) });
+        }
+        let index = PINS
+            .iter()
+            .position(|&id| id == pin)
+            .expect("validated managed pin");
+        self.outputs[index] = high;
+    }
+
+    fn make_safe(&mut self, pin: u8) {
+        self.apply_managed(pin, Config::default());
+        self.write_managed(pin, false);
+    }
+
+    pub fn release_for_task(&mut self, id: u32) {
+        if let Some(app) = NonZeroU32::new(id) {
+            for pin in self.leases.release_all(app).into_iter().flatten() {
+                self.make_safe(pin);
+            }
+        }
+    }
+
+    fn owners(&self, response: &mut [u8]) -> usize {
+        #[cfg(feature = "esp32c3")]
+        const TRACKED: &[u8] = &PINS;
+        #[cfg(feature = "esp32c6")]
+        const TRACKED: &[u8] = &[0, 3, 10, 22];
+        response[0] = u8::from(!crate::policy::SIGNED && self.registry.is_some());
+        response[1] = TRACKED.len() as u8;
+        let mut cursor = 2;
+        for &pin in TRACKED {
+            let (kind, id) = if let Some(owner) = self.leases.owner(pin) {
+                (3, owner.get())
+            } else if pin == PWM_PIN && self.pwm.duty.is_some() {
+                (2, 0)
+            } else if self.managed(pin) {
+                (1, 0)
+            } else {
+                (0, 0)
+            };
+            response[cursor..cursor + 2].copy_from_slice(&[pin, kind]);
+            response[cursor + 2..cursor + 6].copy_from_slice(&id.to_le_bytes());
+            cursor += 6;
+        }
+        cursor
     }
 
     fn pwm_status(&self, response: &mut [u8]) -> usize {
@@ -138,6 +199,8 @@ impl Modules {
         response: &mut [u8],
     ) -> Result<usize, u8> {
         match (operation, payload) {
+            (protocol::GPIO_OWNERS, []) => return Ok(self.owners(response)),
+            (protocol::GPIO_OWNERS, _) => return Err(3),
             (protocol::PWM_INFO, []) => return Ok(self.pwm_status(response)),
             (protocol::PWM_WRITE, _) if crate::policy::SIGNED => return Err(13),
             (protocol::PWM_WRITE, &[duty]) => {
@@ -170,6 +233,9 @@ impl Modules {
             (protocol::GPIO_LIST, []) => {}
             (protocol::GPIO_CONFIGURE, &[pin, mode, initial, pull]) => {
                 let index = PINS.iter().position(|&id| id == pin).ok_or(10u8)?;
+                if self.leases.owner(pin).is_some() {
+                    return Err(10);
+                }
                 let config = Config::from_bytes([mode, initial, pull]).ok_or(3u8)?;
                 let mut configs = *registry.configs();
                 configs[index] = config;
@@ -187,16 +253,12 @@ impl Modules {
             }
             (protocol::GPIO_WRITE, &[pin, high @ 0..=1]) => {
                 let index = PINS.iter().position(|&id| id == pin).ok_or(10u8)?;
-                if registry.configs()[index].mode != Mode::Output {
+                if registry.configs()[index].mode != Mode::Output
+                    || self.leases.owner(pin).is_some()
+                {
                     return Err(10);
                 }
-                let gpio = GPIO::regs();
-                if high == 1 {
-                    gpio.out_w1ts().write(|w| unsafe { w.bits(1 << pin) });
-                } else {
-                    gpio.out_w1tc().write(|w| unsafe { w.bits(1 << pin) });
-                }
-                self.outputs[index] = high == 1;
+                self.write_managed(pin, high == 1);
             }
             _ => return Err(3),
         }
@@ -219,5 +281,53 @@ impl Modules {
             ]);
         }
         Ok(1 + PINS.len() * 5)
+    }
+}
+
+impl crate::native::TaskIo for Modules {
+    fn pin_call(&mut self, operation: u32, app_id: u32, pin: u32, argument: u32) -> u32 {
+        if crate::policy::SIGNED || self.registry.is_none() {
+            return 3;
+        }
+        let (Ok(pin), Some(app)) = (u8::try_from(pin), NonZeroU32::new(app_id)) else {
+            return 1;
+        };
+        if !PINS.contains(&pin) || argument > 1 || (operation == 8 && argument != 0) {
+            return 1;
+        }
+        match operation {
+            6 => {
+                let occupied = self.managed(pin) || (pin == PWM_PIN && self.pwm.duty.is_some());
+                match self.leases.claim(pin, app, occupied) {
+                    Ok(true) => {
+                        let config = Config {
+                            mode: Mode::Output,
+                            initial_high: argument == 1,
+                            pull: gpio::Pull::Floating,
+                        };
+                        self.apply_managed(pin, config);
+                        self.write_managed(pin, argument == 1);
+                        0
+                    }
+                    Ok(false) => 0,
+                    Err(ClaimError::Busy) => 2,
+                    Err(ClaimError::Unsupported) => 1,
+                }
+            }
+            7 if self.leases.owner(pin) == Some(app) => {
+                self.write_managed(pin, argument == 1);
+                0
+            }
+            8 if self.leases.release(pin, app) => {
+                self.make_safe(pin);
+                0
+            }
+            7 | 8 => 2,
+            _ => 1,
+        }
+    }
+
+    fn release_all(&mut self, app_id: u32) {
+        self.release_for_task(app_id);
     }
 }

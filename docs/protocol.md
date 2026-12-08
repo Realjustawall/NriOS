@@ -53,9 +53,9 @@ Info reports zero slots and zero usable app store capacity if the app partition 
 | CRC-32 of preceding header bytes | 4 |
 | Native application code | Declared length |
 
-Target IDs are 1 for ESP32-C3, 2 for ATmega328P, 3 for ATmega2560, 4 for STM32F100RB, 5 for ESP32-C6, 6 for Raspberry Pi Pico (RP2040), 7 for STM32F405, 8 for ESP32 LX6, 9 for ESP32-S3 LX7, 10 for Raspberry Pi Pico 2 (RP2350 ARM), and 11 for Raspberry Pi Pico 2 (RP2350 RISC-V). Match the package architecture to the value returned by Info. Code size, stack size, and entry constraints depend on the target. For ESP32-C3, ABI 1 requires 4–2,048 bytes of code in whole words, an aligned RV32IMC entry, a 16-byte aligned stack declaration of at most 2,048 bytes, and position-independent code. ID defines the update target. Version is an operator-supplied label. The SDK's linker rejects static data sections and the packaging tool accepts one RV32 executable section and no residual relocations. The tools expect a trusted toolchain and application author. Bytecode validation, instruction filtering, and signature verification are outside this development ABI.
+Target IDs are 1 for ESP32-C3, 2 for ATmega328P, 3 for ATmega2560, 4 for STM32F100RB, 5 for ESP32-C6, 6 for Raspberry Pi Pico (RP2040), 7 for STM32F405, 8 for ESP32 LX6, 9 for ESP32-S3 LX7, 10 for Raspberry Pi Pico 2 (RP2350 ARM), 11 for Raspberry Pi Pico 2 (RP2350 RISC-V), and 15 for the Netduino2 STM32F205 emulator profile. Match the package architecture to the value returned by Info. Code size, stack size, and entry constraints depend on the target. For ESP32-C3, ABI 1 requires 4–2,048 bytes of code in whole words, an aligned RV32IMC entry, a 16-byte aligned stack declaration of at most 2,048 bytes, and position-independent code. ID defines the update target. Version is an operator-supplied label. The SDK's linker rejects static data sections and the packaging tool accepts one RV32 executable section and no residual relocations. The tools expect a trusted toolchain and application author. Bytecode validation, instruction filtering, and signature verification are outside this development ABI.
 
-The entry takes an event callback and its opaque context, as specified by [nrios_app.h](../sdk/nrios_app.h). Pass the original context back unchanged when emitting an event. The callback records at most eight values and returns -1 when full. The entry must return an i32 and preserve RV32 psABI callee-saved registers, including `s0`. Stack space is a shared 2 KiB execution area dedicated to applications and cleared before each call. The declared size is checked at installation. These stack and register details describe the RV32 ABI. On STM32F100RB, STM32F405, RP2040, and RP2350 ARM, the entry follows AAPCS32 for Thumb with a halfword-aligned code offset. The loader uses a dedicated PSP stack with space reserved for exception entry. The declared stack limit is checked at installation. The synchronous Thumb runner applies a nominal 100 ms execution budget.
+The entry takes an event callback and its opaque context, as specified by [nrios_app.h](../sdk/nrios_app.h). Pass the original context back unchanged when emitting an event. The callback records at most eight values and returns -1 when full. The entry must return an i32 and preserve RV32 psABI callee-saved registers, including `s0`. Stack space is a shared 2 KiB execution area dedicated to applications and cleared before each call. The declared size is checked at installation. These stack and register details describe the RV32 ABI. On STM32F100RB, STM32F405, STM32F205 Netduino2 QEMU, RP2040, and RP2350 ARM, the entry follows AAPCS32 for Thumb with a halfword-aligned code offset. The loader uses a dedicated PSP stack with space reserved for exception entry. The declared stack limit is checked at installation. The synchronous Thumb runner applies a nominal 100 ms execution budget.
 
 The ESP32 LX6 and ESP32-S3 LX7 profiles accept the Xtensa call0 calling convention. The entry offset and code length are aligned to four bytes. Applications receive the existing event callback and opaque context. The kernel copies code to IRAM with aligned word stores and synchronizes instruction fetch before entering the app. The synchronous runner reports status 11 and records operation 20 on an exception or an 8,000,000-cycle timer budget expiry. Background tasks use CCOMPARE0 and resume every 80,000 cycles until they return, fault, or exhaust 1,000 slices. Snapshots expose the Xtensa exception cause and PC. Operation 20 uses kind 1 for an Xtensa exception and kind 2 for budget expiry. App installation and removal are blocked while that app is active.
 
@@ -100,14 +100,138 @@ The firmware commits changed configuration to the reserved 8 KiB `nrios-gpio` pa
 | SSD1306 show | 26 | Address, first line length, second line length (u8 each), then both lines as printable ASCII | Empty |
 | ECM hardware info | 27 | Empty | Report version, source (u8 each), known and set flag masks (u16 each), boot mode and chained state (u8 each) |
 | Last application fault location | 28 | Empty | Empty or app ID, package version, code CRC32 (u32 each), code offset (u16) |
+| RV32 kernel capabilities / weighted task start | 29 | Empty for capabilities; otherwise app ID (u32), weight (u8) | Capabilities: min weight, max weight, mailbox depth (u8 each); start: existing task snapshot |
+| RV32 crash history | 30 | Empty | Entry count (u8), up to three 19-byte records, newest first |
+| RV32 task pause | 31 | App ID (u32) | Task snapshot |
+| RV32 task resume | 32 | App ID (u32) | Task snapshot |
+| RV32 recovery capabilities / start with fault retries | 33 | Empty for capability discovery; otherwise app ID (u32), weight (u8), retry limit (u8) | Maximum retry limit (u8) or task snapshot |
+| RV32 task recovery counts | 34 | Empty | Count (u8), then app ID (u32), retry limit and attempts consumed (u8 each) |
+| RV32 development package export | 35 | Empty for capability discovery; otherwise app ID (u32), byte offset (u16) | Capability byte 1, or package size and offset (u16 each), export tag (u32), 1–56 bytes of NRA1 data |
+| ESP32 development autostart list | 36 | Empty | Current boot state and next-boot selection |
+| ESP32 development autostart set | 37 | App ID (u32), enabled (u8, 0 or 1) | Current boot state and next-boot selection |
+| ESP32 development skip this boot | 38 | Empty, only during the pending boot window | Current boot state and unchanged future selection |
+| ESP32 managed GPIO ownership snapshot | 39 | Empty | App claims capability (u8), record count (u8), then pin, owner kind (u8 each), app ID (u32) per record |
+| ESP32 development native bus ownership snapshot | 40 | Empty | Application lease capability (u8), capacity (u8), lease count (u8), then bus kind, endpoint (u8 each), app ID (u32) per lease |
+| ESP32 saved module settings | 41 | Empty | Flags, BME280 address, SSD1306 address, zero reserved (u8 each), generation (u32) |
+| ESP32 save module settings | 42 | Flags, BME280 address, SSD1306 address (u8 each) | Saved settings as in operation 41 |
+| ESP32 read saved BME280 | 43 | Empty | Same sample as explicit operation 24 |
+| ESP32 update saved SSD1306 | 44 | First/second line lengths (u8 each), then ASCII lines | Empty on success |
 
-A scheduler snapshot is task count (u8), hardware-backed unprivileged app mode enabled (u8), followed by up to two 28-byte entries. Entry fields are App ID (u32), state (u8), exit code (i32), trap cause (u32), PC (u32), trap address (u32), completed time slices (u16), has last event (u8), last event (u32). States are 1 runnable, 2 exited, 3 faulted, 4 stopped, and 5 budget exceeded. Returned task records are retained until their slot is reused. Runs that fault return status 11. Status 12 indicates a busy application or task slot. On ESP32-C3/C6, applications can voluntarily yield via ecall number 3 in `a7`. The timer preempts code that keeps running. On STM32F100RB, STM32F405, RP2040, and RP2350 ARM, the scheduler uses nominal 1 ms SysTick slices, with a limit of 1,000 completed slices. The cause field is 1 for HardFault or 2 for budget expiry, and the fault address field is zero. Install, remove, and synchronous Run return status 12 for a currently active app. Synchronous Run also returns 12 when both task arenas are in use.
+Operations 29–35 are supported on the shared RV32 scheduler (ESP32-C3/C6 and
+RP2350 RISC-V). Untouched ARM, AVR and Xtensa profiles keep their previous ABI.
+Weighted starts grant 1–4 dispatch turns per round to each runnable task, with
+weight 1 for legacy starts. A larger weight neither raises execution budgets
+nor starves a lower-weight runnable peer. Paused tasks keep their context and mailbox without
+consuming dispatch turns; they still reserve their slot and can be stopped. Each crash record contains boot-local
+sequence, app ID, cause and PC (u32 each), completed time slices (u16), and kind
+(u8: 2 for budget, 4 for a trap). The history is volatile and oldest entries are
+evicted. Existing last-fault operations retain their original format.
+
+Start-with-recovery is opt-in and accepts a retry limit of 0–3 per task start.
+It retries native faults only, not a clean return, operator stop, policy denial,
+or execution-budget exhaustion. Each retry starts with a clean stack, registers,
+mailbox and per-attempt timer budget, and gives a runnable peer the next turn.
+Installed storage is not changed. Before reusing executable RAM, the kernel
+checks its checksum against the previously accepted image. This is a corruption
+check, not a cryptographic security boundary. Counts are boot-local and are
+replaced when the task record is reused. Recovery cannot undo peripheral
+side effects from the failed attempt.
+
+Export is read-only and available in development firmware. Signed deployment
+returns status 13 even for an installed app. Hosts must check the ID, size,
+offset, tag and package CRCs, and discard incomplete or mixed revisions.
+The tag is CRC-32 of the first 40 header bytes followed by code, excluding
+embedded CRC words. It is a consistency marker rather than authentication.
+An exported NRA1 file is executable machine code, not source or debug symbols.
+
+Autostart is implemented for ESP32-C3/C6 development firmware with a verified
+`nrios-boot` partition. Responses contain state (u8: 0 idle, 1 pending, 2
+dispatched, 3 skipped, 4 failed), count (u8), then selected app IDs (u32 each).
+The journal uses two alternate erase sectors. Selections bind to the exact
+installed record and become inactive when the app is updated, removed or
+reinstalled. New selections first take effect after reboot. During the first
+3 seconds after the boot plan is read, the operator can skip this boot
+without clearing future selections. A corrupt journal results in no launch;
+normal manual management remains available. Signed deployment denies these
+operations, and a missing partition leaves this feature unavailable. A
+dispatched task remains subject to ordinary execution limits and is not
+automatically restarted.
+
+The ESP32-C3/C6 GPIO ownership snapshot reports free (0), management (1),
+PWM (2), and application (3) owners. Only an application owner has a
+nonzero app ID. The snapshot describes the tracked GPIOs, not the whole board
+pinout. ADC borrows a pin only during the synchronous read; an application
+lease can block that read on overlapping GPIOs. Existing management reconfiguration
+may explicitly take a pin back from PWM, but cannot take a running app's lease.
+
+On ESP32-C3/C6 development firmware with a working GPIO registry, a native
+task may use ecall 6 to claim GPIO3 or GPIO10 as a push-pull output (a0 pin,
+a1 initial level), ecall 7 to write its own pin (a0 pin, a1 level), and
+ecall 8 to release it (a0 pin, a1 zero). a0 returns 0 success, 1 invalid
+pin or argument, 2 busy or not the owner, or 3 unavailable by configuration,
+target, or policy. Reclaiming a pin already owned by the caller is idempotent.
+A paused task retains its leases. Stop, exit, fault, and timeout release
+them and disable the output; a recovering application starts with no leases.
+This manages calls made through the kernel. Trusted machine-mode applications
+are not isolated from direct hardware access.
+
+On ESP32-C3/C6 development firmware, native RV32 ecalls 9 and 10 claim and
+release a bus endpoint (a0 kind=1 I²C, 2 SPI; a1 7-bit I²C address 0x08–0x77,
+or zero for the board's fixed SPI chip-select). A task may hold two out of
+four total leases. Claims are idempotent and do not probe electrical hardware.
+I²C claims are per address, while SPI currently has one chip-select. Host
+raw and module transactions for a leased endpoint return status 29.
+Other I²C addresses are available to the host or a second app; all physical
+transactions on each controller are serialized. While a host I²C
+module transaction is between packets, native bus calls return busy rather
+than reenter the controller.
+
+Ecall 11 transfers over an owned I²C address: a0 address, a1 write length
+in bits 0–7 and read length in bits 8–15, a2 packed little-endian write data.
+Each length is 0–4, with at least one nonzero length. Ecall 12 transfers over
+the owned SPI endpoint: a0 mode (0–3), a1 length (1–4), a2 little-endian
+write data. A successful transfer returns a0=0 and the packed read data in
+a1. Other a0 results are 1 invalid argument, 2 busy or not owner, 3 unsupported
+or disabled, 4 I²C no acknowledgement, 5 timeout, and 6 controller error.
+No application pointer is accepted by the kernel. After 16 native transfer
+attempts in one task execution, another attempt exhausts its execution budget.
+Paused tasks hold their leases, while stop, exit, faults, and budget exhaustion
+release them. Signed builds deny native leases. These rules do not prevent
+direct register access by trusted machine-mode code.
+
+On ESP32-C3/C6 development firmware with a verified `nrios-module` partition,
+operations 41–44 manage a two-bank preferences journal for BME280 and SSD1306.
+Bits 0 and 1 enable the saved BME280 and SSD1306 operations respectively;
+all other flag bits are reserved. Accepted BME280 addresses are 0x76/0x77,
+and accepted SSD1306 addresses are 0x3c/0x3d. A blank journal supplies enabled
+presets at 0x76/0x3c (generation zero). No scanning or I²C transfer occurs
+when reading or writing preferences. An unchanged save does not rewrite
+flash or increment the generation.
+
+Saved-address operations use the current on-device selection and apply the
+same lease, timing, and validation rules as explicit-address operations.
+A disabled saved operation returns status 30. Explicit-address commands 24
+and 26 remain available to development callers regardless of that flag.
+An unavailable or corrupt preference partition returns storage status 6
+without affecting explicit commands. Signed builds deny all four new
+operations with status 13. Settings are not proof that a sensor is present.
+
+RV32 native apps use ecall 4 to send a 32-bit value (a0 = destination app ID,
+a1 = value); a0 returns 0 (queued), 1 (no live peer or self-send), or 2
+(queue full). Ecall 5 receives without blocking: a0 returns 0 on success,
+with sender app ID in a1 and value in a2, or 1 for an empty queue. Each task
+holds at most four messages in FIFO order. Messages are volatile; a task's
+inbox is discarded on exit, stop, fault or budget expiry. The kernel supplies
+the sender ID. No application pointer enters these syscalls. See
+`sdk/nrios_riscv.h` and `examples/mailbox.c`.
+
+A scheduler snapshot is task count (u8), hardware-backed unprivileged app mode enabled (u8), followed by up to two 28-byte entries. Entry fields are App ID (u32), state (u8), exit code (i32), trap cause (u32), PC (u32), trap address (u32), completed time slices (u16), has last event (u8), last event (u32). States are 1 runnable, 2 exited, 3 faulted, 4 stopped, and 5 budget exceeded, 6 paused (RV32). Returned task records are retained until their slot is reused. Runs that fault return status 11. Status 12 indicates a busy application or task slot. On ESP32-C3/C6, applications can voluntarily yield via ecall number 3 in `a7`. The timer preempts code that keeps running. On STM32F100RB, STM32F405, STM32F205 Netduino2 QEMU, RP2040, and RP2350 ARM, the scheduler uses nominal 1 ms SysTick slices, with a limit of 1,000 completed slices. The cause field is 1 for HardFault or 2 for budget expiry, and the fault address field is zero. Install, remove, and synchronous Run return status 12 for a currently active app. Synchronous Run also returns 12 when both task arenas are in use.
 
 The RP2350 RISC-V development profile follows the RV32 psABI with the existing event and exit gateways. It reports two slots and machine-mode execution. The default profile and QEMU fixture report zero app-store bytes. The Hazard3 flash image reports 16 KiB of app journal capacity and has a separate 8 KiB GPIO journal. Its reserved flash area is separate from the ARM journal. Background dispatch uses the machine timer with nominal 1.5 ms slices and a limit of 64 slices or 512 traps per task. Task snapshots preserve the RISC-V machine trap cause, PC and trap value.
 
 The signed RP2350 RISC-V board profile reports 16 KiB of app journal space in its own flash range. It denies application removal, GPIO changes, PWM writes, raw I²C/SPI transfers, BME280 sampling, and SSD1306 updates with status 13. Start and Run require U-mode PMP and return status 18 when it is unavailable. The PMP configuration maps the current app's code as read-only executable and its stack as read/write non-executable. A lower-priority deny rule covers the rest of the 32-bit address space, including the ROM and peripherals which Hazard3 otherwise permits in U-mode. Security and task flags report the detected isolation state. The signed QEMU virt fixture uses RAM for packages.
 
-On STM32F100RB, STM32F405, RP2040, and RP2350 ARM, the synchronous Run request returns status 11 on a recoverable HardFault or execution budget expiry. Operation 20 reports the most recent failure since boot. Kind 1 is HardFault and kind 2 is SysTick budget expiry. Successful runs leave the last fault available. A device without this extension returns status 2.
+On STM32F100RB, STM32F405, STM32F205 Netduino2 QEMU, RP2040, and RP2350 ARM, the synchronous Run request returns status 11 on a recoverable HardFault or execution budget expiry. Operation 20 reports the most recent failure since boot. Kind 1 is HardFault and kind 2 is SysTick budget expiry. Successful runs leave the last fault available. A device without this extension returns status 2.
 
 Cortex-M, Xtensa and RISC-V firmware also report the corresponding location through operation 28 when the saved PC falls inside the loaded application image. The offset is measured from the first byte of that image and supports symbols linked at address zero. The code CRC32 covers the package's executable bytes. The report identifies the version that actually ran, even after an app is updated. A fault outside the loaded image leaves this response empty. Both synchronous and background faults use the same last-fault record.
 
@@ -172,3 +296,154 @@ RP2350 flag bits 0–6 describe the secure-boot fuse, secure debug-disable fuse,
 AVR sources use bits 7–15 for BOOTRST, SPIEN, DWEN on ATmega328P or JTAGEN on ATmega2560, LB1, LB2, BLB01, BLB02, BLB11, and BLB12. A set report bit indicates a programmed active-low fuse or lock bit. AVR reports zero for both boot mode and chained state. BOOTRST describes the configured reset-vector fuse. The operation reads fixed fuse and lock locations and takes an empty request. If BLB01 is programmed, AVR firmware returns status 27 for an app-store commit before the first erase or write. List, Run and GPIO operations remain available.
 
 In the signed profile, install takes an envelope consisting of ASCII `NRS2`, a 64-byte Ed25519 signature, and the existing app package. The signature covers every package byte. The device verifies against the embedded public key; the CLI and Studio accept this envelope as-is. Signed profiles deny unsigned packages, application removal, GPIO configuration changes, and GPIO writes. On ESP32-C3, Xtensa, and Pico, additional management writes are denied according to the active profile. Xtensa and Pico deny I²C transfers and PWM writes. Status 13 means a denied operation or unsuccessful signature validation. Status 14 means a version would roll back or conflict. Repeating an identical signed, already-installed package is idempotent.
+
+## Persistent autostart retry policy (ESP32-C3/C6 development)
+
+Operation 45 reads the boot state and rules for exact installed revisions.
+The success data begins with `state:u8, count:u8`, followed by at most two
+13-byte little-endian records:
+`app_id:u32, store_generation:u32, package_tag:u32, retry_limit:u8`.
+Operation 46 sets a 0–3 limit using one such record, including the identity
+returned by 45. It returns the same report. A stale identity or no matching
+autostart selection returns status 8, and a bad limit returns status 3.
+Signed deployments reject both operations with status 13. Commands 36–38
+keep their previous format; enabling an already selected revision preserves
+its retry limit. No retry setting enables autostart on its own.
+
+The two-bank boot journal reads legacy NRB1 records as zero retries.
+The next changed rule is committed as a checksummed NRB2 record in the
+other bank, without touching the application journal. If the write tears,
+the last valid record is used; with no valid record, automatic launch is
+disabled. NRB2 is not understood by older firmware; do not rely on a
+downgrade retaining the new policy. The boot window compares both identity
+and limit to the saved boot plan before dispatch. Changes affect a later
+boot, and the per-task retry counter is not written back to flash.
+
+
+## Transactional app rename (ESP32-C3/C6 development)
+
+Operation 47 with no payload reports the maximum label length (16 bytes).
+With a 4-byte little-endian app ID, it returns a 12-byte current revision
+token (`id:u32, store_generation:u32, package_tag:u32`) followed by the
+normal 30-byte metadata record. To rename, send the complete token and the
+new 1–16 byte printable ASCII label (not all spaces). The reply is the
+updated metadata record. A stale token returns status 31, a missing app
+returns 8, and a live or paused task returns 12. Signed deployments deny
+all three forms with status 13. Older ports return unknown operation.
+
+A changed label is committed to the app’s alternate journal bank. It
+preserves the ID, version, entry, stack and executable bytes, but replaces
+the package identity, so old boot selections cannot follow. An identical
+label with a valid token does not write or rotate the identity.
+
+
+## App-owned word storage (ESP32-C3/C6 development)
+
+UART operation 48 has no inputs and reports `keys_per_app:u8, write_attempts_per_slot_per_boot:u8`.
+It returns 6 for a missing/invalid data partition or unreadable registry,
+and 13 in signed profiles. No UART command reads or writes an app's words.
+
+Optional RV32 ecalls 13/14/15 get, set, or delete one word.
+In: `a0=key (0–3), a1=value (set only)`. Out: `a0=status, a1=value`
+(get only). Status 0 is success, 1 invalid argument, 2 missing key, 3
+unsupported/denied, 4 exhausted quota, 5 storage error. Only firmware built
+with this optional ABI can be expected to handle these calls. The kernel
+uses the current task's app ID, installed revision and storage slot; no
+pointers or external app IDs are supplied by the app. A temporarily busy
+host bus transaction may make storage unavailable to the interleaved task.
+
+The partition is `nrios-data`, type 0x40 subtype 4, offset 0x11a000,
+length 0x2000, unencrypted development configuration. The journal alternates
+two 4 KiB banks and verifies its record before changing the current
+state. It is not secure erase: superseded records can remain in flash,
+but the ABI cannot access them from a different installed identity.
+Data is not migrated or included in app backups. Writes include failed
+attempts in the per-slot boot quota; non-changing operations avoid erase
+cycles. Do not treat this as guaranteed electrical endurance.
+
+### Optional persistent fault read (operation 49)
+
+The development C3/C6 fault-journal profile accepts no payload. Older images
+may report operation unavailable; profiles lacking a readable permitted
+journal return storage unavailable. After the usual success status byte:
+
+- Schema `1:u8`, flags `u8` (bit 0 latest fault still buffered, bit 1 journal
+  halted after a write error), free rows `u16`, remaining write attempts
+  this boot `u8`, record count `u8` (0–2).
+- Each newest-first record is 24 bytes: `journal_sequence:u32, app_id:u32,
+  app_version:u32, code_crc:u32, cause:u32, code_offset:u16, kind:u8,
+  reserved:u8`. Integer fields are little-endian. Offset `0xffff` means
+  unavailable; kind 2 is budget exceeded and kind 4 is a RISC-V trap.
+  Reserved must be zero.
+
+The counter is journal-local, not a timestamp or the sequence of the
+unchanged volatile operation 30. A matching code CRC is not authentication.
+This operation does not flush, clear or mutate storage. Full journals keep
+returning their most recent committed records.
+
+### Optional application event pages (operation 50)
+
+Only C3/C6 development images built with `app-event-stream` expose this
+operation. The request is `last_epoch:u64, after_sequence:u32,
+fresh_proposal:u64`, little-endian. On first read send epoch and sequence
+zero; on every request choose a fresh, nonzero proposal using the host's
+random number source. The first valid read labels the RAM ring for the
+current boot with its proposal. Other readers cannot replace that label.
+The label is not a credential and no flash or configuration changes.
+
+After the usual status, the response is `schema=1:u8, flags:u8,
+epoch:u64, oldest:u32, newest:u32`, then zero to two complete 20-byte rows
+of `sequence:u32, app_id:u32, app_version:u32, uptime_ms:u32, value:u32`.
+Integers are little-endian. A reset flag (bit 0) means the supplied nonzero
+epoch differs or its cursor is beyond the current head; restart from
+`oldest - 1` for that page rather than treating it as loss. An exhausted
+sequence flag (bit 1) means read any remaining rows, then stop polling;
+sequence does not wrap. Uptime saturates at the largest `u32` millisecond
+value and is not wall time.
+
+An empty ring reports `oldest = newest = 0`. Otherwise the firmware clamps
+the cursor to at least `oldest - 1`, which allows a previously attached
+client to calculate exact global overwrite loss. Filtering after collection
+does not reveal which apps produced overwritten rows. From the selected
+cursor, rows are contiguous and oldest-first. On success resume after the
+last sequence received. Pages do not consume records; signed images deny
+this interface. The old RUN result buffer and event return codes are unchanged.
+
+
+### Netduino2 emulator identity (15)
+
+The read-only STM32F205 Netduino2 probe reports ABI 0, no native slots and
+the modeled memory sizes. It returns unavailable for non-INFO operations.
+The separate volatile native image reports ABI 1, two 768-byte code slots
+and 512-byte declared stack limits. Its reported flash/SRAM are the QEMU
+model sizes, not a physical chip measurement; application-store capacity is
+zero and installed apps do not survive restart. The native image exposes
+the common Thumb scheduler, not flash programming, signed deployment or
+hardware peripheral access. Studio allows this identity only on its local
+emulator connection path.
+
+### Development I²C module catalog and TMP102 read (operations 51–52)
+
+On ESP32-C3/C6, operation 51 accepts no payload and sends no I²C traffic.
+The reply is `schema=1:u8, count:u8` followed by count rows of
+`module_id:u8, first_address:u8, last_address:u8, flags:u8`.
+Rows identify drivers supported by the firmware, not discovered devices.
+IDs 1, 2 and 3 describe BME280, SSD1306 and TMP102. Flag bit 0 means saved
+settings are available, bit 1 temperature-read capability, and bit 2
+display-draw capability. Existing operations and saved BME280/SSD1306
+records are unchanged.
+
+Operation 52 currently accepts only `[3, address]`, where address is
+the explicitly selected 7-bit TMP102 address 0x48–0x4B. It refuses an
+app-owned address with status 29 before touching the bus. The driver
+writes only the temperature-register pointer 0 and reads two bytes in
+one repeated-START transaction. It neither writes configuration nor
+requests a conversion. See the [TI TMP102 datasheet](https://www.ti.com/lit/ds/symlink/tmp102.pdf)
+for mode and ALERT behavior: a read may acknowledge an interrupt-mode
+ALERT, and after power-up a zero register value may precede the first
+conversion. A successful response is
+`[3, address, extended:u8, sixteenths_c:i16]` with the signed value
+little-endian; `extended` is 0 for 12-bit and 1 for 13-bit format.
+Invalid padding in the sensor response returns status 32. Bus errors
+and timeouts retain their existing statuses. Both operations are
+denied by signed deployment firmware; neither operation scans the bus.

@@ -1,0 +1,18 @@
+[package]
+name = "nrios-stm32f205"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+qemu-volatile = []
+
+[dependencies]
+cortex-m-rt = { version = "0.7.5", features = ["device"] }
+nrios-core = { path = "../../core" }
+
+[[bin]]
+name = "nrios-stm32f205"
+path = "src/main.rs"
+test = false
+bench = false

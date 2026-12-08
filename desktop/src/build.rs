@@ -36,6 +36,11 @@ impl Language {
         }
     }
 
+    pub fn supported_on(self, target: Target) -> bool {
+        self != Self::Rust
+            || !(target.is_xtensa() || matches!(target, Target::Atmega328p | Target::Atmega2560))
+    }
+
     pub fn template(self, target: Target) -> (&'static str, &'static str) {
         if matches!(target, Target::Atmega328p | Target::Atmega2560) && self == Self::Assembly {
             return (
@@ -87,6 +92,9 @@ pub struct Artifact {
     pub code_bytes: usize,
     pub target: Target,
     pub symbols: Option<PathBuf>,
+    pub(crate) native_elf: PathBuf,
+    pub(crate) elf_digest: [u8; 32],
+    pub(crate) project_inputs: Option<[u8; 32]>,
 }
 
 impl Artifact {
@@ -146,6 +154,254 @@ pub fn build(
     spec: &Spec,
     tools: &Tools,
 ) -> Result<Artifact, String> {
+    with_scratch(root, spec, |scratch, parent| {
+        compile(root, path, language, spec, tools, scratch, parent)
+    })
+}
+
+fn linker_script(target: Target) -> &'static str {
+    match target {
+        Target::Atmega328p | Target::Atmega2560 => "ports/avr/app.ld",
+        Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => "ports/rp2040/app.ld",
+        Target::Stm32f100rb | Target::Stm32f205Qemu => "ports/stm32f100/app.ld",
+        Target::Esp32Xtensa | Target::Esp32S3 => "ports/esp32xtensa/app.ld",
+        _ => "sdk/rv32-app.ld",
+    }
+}
+
+fn thumb_clang_flags(target: Target) -> Option<[&'static str; 4]> {
+    let cpu = match target {
+        Target::Rp2040 => "-mcpu=cortex-m0plus",
+        Target::Rp2350Arm => "-mcpu=cortex-m33",
+        Target::Stm32f100rb | Target::Stm32f205Qemu => "-mcpu=cortex-m3",
+        Target::Stm32f405 => "-mcpu=cortex-m4",
+        _ => return None,
+    };
+    Some(["--target=arm-none-eabi", cpu, "-mthumb", "-mfloat-abi=soft"])
+}
+
+fn riscv_clang_flags(target: Target) -> [&'static str; 4] {
+    [
+        "--target=riscv32-unknown-none-elf",
+        if target == Target::Rp2350Riscv { "-march=rv32imac" } else { "-march=rv32imc" },
+        "-mabi=ilp32",
+        "-mno-relax",
+    ]
+}
+
+fn avr_flags(target: Target) -> [&'static str; 8] {
+    [
+        if target == Target::Atmega328p { "-mmcu=atmega328p" } else { "-mmcu=atmega2560" },
+        "-Os",
+        "-mrelax",
+        "-ffreestanding",
+        "-fno-jump-tables",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-unwind-tables",
+    ]
+}
+
+const XTENSA_FLAGS: [&str; 12] = [
+    "-mabi=call0",
+    "-mno-longcalls",
+    "-fno-use-linker-plugin",
+    "-fno-builtin",
+    "-Os",
+    "-ffreestanding",
+    "-fPIC",
+    "-fno-jump-tables",
+    "-falign-functions=4",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-unwind-tables",
+];
+
+pub fn supports_project(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Esp32C3 | Target::Esp32C6 | Target::Stm32f100rb | Target::Stm32f205Qemu | Target::Stm32f405
+            | Target::Rp2040 | Target::Rp2350Arm | Target::Rp2350Riscv
+            | Target::Atmega328p | Target::Atmega2560 | Target::Esp32Xtensa | Target::Esp32S3
+    )
+}
+
+pub(crate) fn project_inputs(project: &crate::project::Project) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if crate::project::Project::load(&project.path)? != *project {
+        return Err("Project manifest or declared paths changed; reopen and rebuild".into());
+    }
+    let mut digest = Sha256::new();
+    for file in std::iter::once(&project.path).chain(project.files.iter().map(|file| &file.path)) {
+        let path = file.to_str().ok_or("Project file path is not UTF-8")?;
+        let mut bytes = Vec::new();
+        fs::File::open(file).map_err(|error| error.to_string())?.take(512 * 1024 + 1)
+            .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        if bytes.len() > 512 * 1024 {
+            return Err("Declared build input exceeds 512 KiB".into());
+        }
+        digest.update((path.len() as u64).to_le_bytes());
+        digest.update(path.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok(digest.finalize().into())
+}
+
+pub fn build_project(
+    root: &Path,
+    project: &crate::project::Project,
+    spec: &Spec,
+    tools: &Tools,
+) -> Result<Artifact, String> {
+    if !supports_project(spec.target) {
+        return Err(format!("Multi-file C/C++ projects are not supported for {}", spec.target.label()));
+    }
+    if project.spec(spec.target) != *spec {
+        return Err("Save the project metadata before building".into());
+    }
+    if crate::project::Project::load(&project.path)? != *project {
+        return Err(
+            "Project manifest or file paths changed on disk; reopen the project before building"
+                .into(),
+        );
+    }
+    let inputs = project_inputs(project)?;
+    with_scratch(root, spec, |scratch, parent| {
+        let avr = matches!(spec.target, Target::Atmega328p | Target::Atmega2560);
+        let xtensa = spec.target.is_xtensa();
+        let compiler = if avr {
+            &tools.avr_gcc
+        } else if spec.target == Target::Esp32S3 {
+            &tools.xtensa_s3_gcc
+        } else if xtensa {
+            &tools.xtensa_gcc
+        } else {
+            &tools.clang
+        };
+        let mut flags = Vec::new();
+        if avr {
+            flags.extend(avr_flags(spec.target));
+        } else if xtensa {
+            flags.extend(XTENSA_FLAGS);
+            // GCC PIC emits PLT literals for calls between translation units.
+            // Use direct call0 and verify that no absolute code relocations remain.
+            flags.push("-fno-pic");
+        } else {
+            flags.extend(thumb_clang_flags(spec.target).unwrap_or_else(|| riscv_clang_flags(spec.target)));
+            flags.extend([
+                "-Os", "-ffreestanding", "-fPIC", "-ffunction-sections",
+                "-fdata-sections", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+            ]);
+        }
+        let mut diagnostics = Vec::new();
+        let mut objects = Vec::new();
+        for file in project.files.iter().filter(|file| file.build_input) {
+            let object = scratch.join(format!("unit-{}.o", objects.len()));
+            let mut command = Command::new(compiler);
+            command
+                .args(&flags)
+                .args(["-g", "-c", "-I"])
+                .arg(root.join("sdk"))
+                .arg("-I")
+                .arg(&project.root);
+            if file.language == Language::Cpp {
+                command.args(["-x", "c++", "-fno-exceptions", "-fno-rtti"]);
+                if !avr && !xtensa {
+                    command.arg("-nostdinc++");
+                }
+            } else {
+                command.args(["-x", "c"]);
+            }
+            command.arg(&file.path).arg("-o").arg(&object);
+            checked_project_command(
+                command,
+                &format!("Compile {}", file.label),
+                &mut diagnostics,
+            )?;
+            if xtensa {
+                let bytes = fs::read(&object).map_err(|error| error.to_string())?;
+                check_xtensa_project_relocations(&bytes)
+                    .map_err(|error| format!("Compile {}: {error}", file.label))?;
+            }
+            objects.push(object);
+        }
+        let elf = scratch.join("app.elf");
+        let mut linker = Command::new(compiler);
+        linker.args(&flags).arg("-nostdlib");
+        if avr || xtensa {
+            linker.arg("-Wl,--gc-sections");
+        } else {
+            linker.args(["-fuse-ld=lld", "-Wl,--no-relax,--gc-sections"]);
+        }
+        linker
+            .args(["-Xlinker", "-T", "-Xlinker"])
+            .arg(root.join(linker_script(spec.target)))
+            .args(objects)
+            .arg("-o")
+            .arg(&elf);
+        checked_project_command(linker, "Link project", &mut diagnostics)?;
+        if inputs != project_inputs(project)? {
+            return Err("Declared project inputs changed during compilation; build again".into());
+        }
+        let mut artifact = finalize(&elf, spec, scratch, parent, !avr, diagnostics.join("\n"))?;
+        artifact.project_inputs = Some(inputs);
+        Ok(artifact)
+    })
+}
+
+fn check_xtensa_project_relocations(bytes: &[u8]) -> Result<(), String> {
+    use object::elf::{R_XTENSA_32_PCREL, R_XTENSA_SLOT0_OP, SHF_ALLOC};
+
+    let input = object::File::parse(bytes).map_err(|error| error.to_string())?;
+    if input.format() != object::BinaryFormat::Elf
+        || input.architecture() != object::Architecture::Xtensa
+        || input.kind() != object::ObjectKind::Relocatable
+    {
+        return Err("Expected a relocatable Xtensa ELF object".into());
+    }
+    for section in input.sections() {
+        if let object::SectionFlags::Elf { sh_flags } = section.flags()
+            && sh_flags & u64::from(SHF_ALLOC) != 0
+        {
+            for (_, entry) in section.relocations() {
+                if !matches!(
+                    entry.flags(),
+                    object::RelocationFlags::Elf { r_type: R_XTENSA_SLOT0_OP | R_XTENSA_32_PCREL }
+                ) {
+                    return Err("Xtensa code contains an unsupported or absolute relocation; call helpers directly rather than taking their addresses".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_project_command(
+    mut command: Command,
+    stage: &str,
+    diagnostics: &mut Vec<String>,
+) -> Result<(), String> {
+    let driver = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .map_err(|error| format!("{stage}: cannot start {driver}: {error}"))?;
+    let message = output_text(&output);
+    if !output.status.success() {
+        return Err(format!("{stage}: {}\n{message}", output.status));
+    }
+    if !message.is_empty() {
+        diagnostics.push(format!("{stage}: {message}"));
+    }
+    Ok(())
+}
+
+fn with_scratch(
+    root: &Path,
+    spec: &Spec,
+    work: impl FnOnce(&Path, &Path) -> Result<Artifact, String>,
+) -> Result<Artifact, String> {
     validate(spec)?;
     let parent = root.join("build/studio/packages");
     fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
@@ -155,7 +411,7 @@ pub fn build(
         .as_nanos();
     let scratch = parent.join(format!(".build-{}-{suffix}", std::process::id()));
     fs::create_dir(&scratch).map_err(|error| error.to_string())?;
-    let result = compile(root, path, language, spec, tools, &scratch, &parent);
+    let result = work(&scratch, &parent);
     let _ = fs::remove_dir_all(scratch);
     result
 }
@@ -171,14 +427,8 @@ fn compile(
 ) -> Result<Artifact, String> {
     let elf_path = scratch.join("app.elf");
     let avr = matches!(spec.target, Target::Atmega328p | Target::Atmega2560);
-    let arm = spec.target.is_thumb();
     let keep_symbols = !avr;
-    let linker = root.join(match spec.target {
-        Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => "ports/rp2040/app.ld",
-        Target::Stm32f100rb => "ports/stm32f100/app.ld",
-        Target::Esp32Xtensa | Target::Esp32S3 => "ports/esp32xtensa/app.ld",
-        _ => "sdk/rv32-app.ld",
-    });
+    let linker = root.join(linker_script(spec.target));
     let mut compiler;
     if avr {
         if language == Language::Rust {
@@ -186,23 +436,10 @@ fn compile(
         }
         compiler = Command::new(&tools.avr_gcc);
         compiler
-            .args([
-                if spec.target == Target::Atmega328p {
-                    "-mmcu=atmega328p"
-                } else {
-                    "-mmcu=atmega2560"
-                },
-                "-Os",
-                "-mrelax",
-                "-ffreestanding",
-                "-fno-jump-tables",
-                "-ffunction-sections",
-                "-fdata-sections",
-                "-nostdlib",
-                "-Wl,--gc-sections",
-            ])
+            .args(avr_flags(spec.target))
+            .args(["-nostdlib", "-Wl,--gc-sections"])
             .arg("-T")
-            .arg(root.join("ports/avr/app.ld"))
+            .arg(&linker)
             .arg("-I")
             .arg(root.join("sdk"));
         match language {
@@ -226,21 +463,8 @@ fn compile(
             &tools.xtensa_gcc
         });
         compiler
-            .args([
-                "-mabi=call0",
-                "-mno-longcalls",
-                "-fno-use-linker-plugin",
-                "-fno-builtin",
-                "-Os",
-                "-ffreestanding",
-                "-fPIC",
-                "-fno-jump-tables",
-                "-falign-functions=4",
-                "-ffunction-sections",
-                "-fdata-sections",
-                "-nostdlib",
-                "-Wl,--gc-sections",
-            ])
+            .args(XTENSA_FLAGS)
+            .args(["-nostdlib", "-Wl,--gc-sections"])
             .arg("-T")
             .arg(&linker)
             .arg("-I")
@@ -265,7 +489,7 @@ fn compile(
                             Target::Rp2040 => "--target=thumbv6m-none-eabi",
                             Target::Rp2350Arm => "--target=thumbv8m.main-none-eabi",
                             Target::Rp2350Riscv => "--target=riscv32imac-unknown-none-elf",
-                            Target::Stm32f100rb => "--target=thumbv7m-none-eabi",
+                            Target::Stm32f100rb | Target::Stm32f205Qemu => "--target=thumbv7m-none-eabi",
                             Target::Stm32f405 => "--target=thumbv7em-none-eabi",
                             _ => "--target=riscv32imc-unknown-none-elf",
                         },
@@ -279,25 +503,10 @@ fn compile(
             }
             language => {
                 compiler = Command::new(&tools.clang);
-                if arm {
-                    compiler.args([
-                        "--target=arm-none-eabi",
-                        match spec.target {
-                            Target::Rp2040 => "-mcpu=cortex-m0plus",
-                            Target::Rp2350Arm => "-mcpu=cortex-m33",
-                            Target::Stm32f405 => "-mcpu=cortex-m4",
-                            _ => "-mcpu=cortex-m3",
-                        },
-                        "-mthumb",
-                        "-mfloat-abi=soft",
-                    ]);
+                if let Some(flags) = thumb_clang_flags(spec.target) {
+                    compiler.args(flags);
                 } else {
-                    compiler.args([
-                        "--target=riscv32-unknown-none-elf",
-                        if spec.target == Target::Rp2350Riscv { "-march=rv32imac" } else { "-march=rv32imc" },
-                        "-mabi=ilp32",
-                        "-mno-relax",
-                    ]);
+                    compiler.args(riscv_clang_flags(spec.target));
                 }
                 compiler
                     .args([
@@ -352,28 +561,41 @@ fn compile(
             output.status
         ));
     }
-    let bytes = fs::read(&elf_path).map_err(|error| error.to_string())?;
+    finalize(&elf_path, spec, scratch, parent, keep_symbols, diagnostics)
+}
+
+fn finalize(
+    elf_path: &Path,
+    spec: &Spec,
+    scratch: &Path,
+    parent: &Path,
+    keep_symbols: bool,
+    diagnostics: String,
+) -> Result<Artifact, String> {
+    let bytes = fs::read(elf_path).map_err(|error| error.to_string())?;
     let (code, entry) = image(&bytes, spec.target)?;
     let payload = package(code, entry, spec)?;
     let path = parent.join(format!(
         "app-{}-v{}-{}.nra",
         spec.id,
         spec.version,
-        crc32(&payload)
+        Package::parse_for(&payload, spec.target)
+            .expect("validated package")
+            .export_tag()
     ));
     fs::write(scratch.join("package.nra"), &payload).map_err(|error| error.to_string())?;
-    let symbols = if keep_symbols {
-        let build_id = scratch.file_name().unwrap().to_string_lossy();
-        let symbols = parent.join(format!(
-            "app-{}-v{}{}.elf",
-            spec.id,
-            spec.version,
-            build_id.trim_start_matches(".build")
-        ));
-        fs::rename(&elf_path, &symbols).map_err(|error| error.to_string())?;
-        Some(symbols)
-    } else {
-        None
+    let build_id = scratch.file_name().unwrap().to_string_lossy();
+    let native_elf = parent.join(format!(
+        "app-{}-v{}{}.elf",
+        spec.id,
+        spec.version,
+        build_id.trim_start_matches(".build")
+    ));
+    fs::rename(elf_path, &native_elf).map_err(|error| error.to_string())?;
+    let symbols = keep_symbols.then(|| native_elf.clone());
+    let elf_digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&bytes).into()
     };
     fs::rename(scratch.join("package.nra"), &path).map_err(|error| error.to_string())?;
     Ok(Artifact {
@@ -383,16 +605,19 @@ fn compile(
         code_bytes: code.len(),
         target: spec.target,
         symbols,
+        native_elf,
+        elf_digest,
+        project_inputs: None,
     })
 }
 
-fn image(bytes: &[u8], target: Target) -> Result<(&[u8], u16), String> {
+pub(crate) fn image(bytes: &[u8], target: Target) -> Result<(&[u8], u16), String> {
     let parsed = object::File::parse(bytes).map_err(|error| error.to_string())?;
     let expected_architecture = match target {
         Target::Esp32C3 | Target::Esp32C6 | Target::Rp2350Riscv => object::Architecture::Riscv32,
         Target::Esp32Xtensa | Target::Esp32S3 => object::Architecture::Xtensa,
         Target::Atmega328p | Target::Atmega2560 => object::Architecture::Avr,
-        Target::Stm32f100rb | Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => {
+        Target::Stm32f100rb | Target::Stm32f205Qemu | Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => {
             object::Architecture::Arm
         }
     };
@@ -414,7 +639,7 @@ fn image(bytes: &[u8], target: Target) -> Result<(&[u8], u16), String> {
         Target::Esp32Xtensa | Target::Esp32S3 => e_flags & !0x300 == 0,
         Target::Atmega328p => e_flags & 0x7f == 5,
         Target::Atmega2560 => e_flags & 0x7f == 6,
-        Target::Stm32f100rb | Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => {
+        Target::Stm32f100rb | Target::Stm32f205Qemu | Target::Rp2040 | Target::Stm32f405 | Target::Rp2350Arm => {
             e_flags & 0xff00_0400 == 0x0500_0000
         }
     };
@@ -485,7 +710,7 @@ fn image(bytes: &[u8], target: Target) -> Result<(&[u8], u16), String> {
     Ok((data, entry))
 }
 
-fn validate(spec: &Spec) -> Result<(), String> {
+pub(crate) fn validate(spec: &Spec) -> Result<(), String> {
     if spec.id == 0 || spec.version == 0 {
         return Err("Application ID and version must be nonzero".into());
     }

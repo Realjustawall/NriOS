@@ -66,7 +66,7 @@ impl Bus {
         }
     }
 
-    fn exchange(&mut self, mode: u8, write: &[u8], read: &mut [u8]) -> Result<(), u8> {
+    pub(crate) fn exchange(&mut self, mode: u8, write: &[u8], read: &mut [u8]) -> Result<(), u8> {
         if let Some(RawPins(clk, mosi, miso, cs)) = self.raw.take() {
             let cs = Output::new(cs, Level::High, OutputConfig::default());
             self.pins = Some(Pins {

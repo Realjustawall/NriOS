@@ -51,6 +51,15 @@ def test(qemu, directory, image, key, model, *, stack_probe=None):
     with boot(qemu, flash, model, stack_probe=stack_probe) as port:
         security = cli(port, "security")
         assert security["signed_application_policy"] is True
+        # Exercise the actual CLI before the direct protocol probes below.
+        # The host must pass the envelope through, but never authenticate it.
+        broken_path = directory / "bad-signature.nrs"
+        broken_path.write_bytes(original[:4] + bytes([original[4] ^ 1]) + original[5:])
+        for file in (packages / "counter.nra", broken_path):
+            failure = cli(port, "install", file, check=False)
+            assert failure.returncode != 0 and "signed deployment" in failure.stderr, failure.stderr
+        assert cli(port, "list") == []
+        assert cli(port, "install", directory / "counter.nrs")["id"] == 1
         endpoint = SimpleNamespace(port=None, emulator_port=port, timeout=5.0)
         with nrios.connection(endpoint) as fd:
             def request(op, payload=b""):
@@ -68,6 +77,24 @@ def test(qemu, directory, image, key, model, *, stack_probe=None):
             denied(request, 3, original, "rollback")
             denied(request, 3, conflicting_signature.read_bytes(), "rollback")
             denied(request, 4, id_bytes, "signed deployment")
+            denied(request, 35, id_bytes + bytes(2), "signed deployment")
+            denied(request, 36, b"", "signed deployment")
+            denied(request, 37, id_bytes + bytes([1]), "signed deployment")
+            denied(request, 38, b"", "signed deployment")
+            denied(request, 41, b"", "signed deployment")
+            denied(request, 42, bytes([3, 0x77, 0x3d]), "signed deployment")
+            denied(request, 43, b"", "signed deployment")
+            denied(request, 44, bytes([1, 0]) + b"A", "signed deployment")
+            denied(request, 45, b"", "signed deployment")
+            denied(request, 46, bytes(13), "signed deployment")
+            denied(request, 47, b"", "signed deployment")
+            denied(request, 47, struct.pack("<I", 1), "signed deployment")
+            denied(request, 47, bytes(12) + b"New", "signed deployment")
+            denied(request, 48, b"", "signed deployment")
+            denied(request, 53, b"", "signed deployment")
+            denied(request, 53, bytes([1, 0x49]), "signed deployment")
+            denied(request, 54, b"", "signed deployment")
+            denied(request, 55, b"", "signed deployment")
             denied(request, 7, b"\x03\x02\x01\x00", "signed deployment")
             denied(request, 8, b"\x03\x01", "signed deployment")
             check_i2c_modules(request, model, signed=True)
@@ -78,6 +105,16 @@ def test(qemu, directory, image, key, model, *, stack_probe=None):
         with nrios.connection(endpoint) as fd:
             assert nrios.transact(fd, 2, b"", endpoint.timeout) == b"\1" + updated
             assert nrios.transact(fd, 5, id_bytes, endpoint.timeout) == struct.pack("<iBI", 302, 1, 301)
+            assert nrios.transact(fd, 39, b"", endpoint.timeout)[0] == 0
+            assert nrios.transact(fd, 40, b"", endpoint.timeout) == bytes([0, 4, 0])
+            if stack_probe is None:
+                from qemu_pin_leases import fixture as pin_fixture
+                pin_fixture(directory, 1 if model == "esp32c3" else 5, "PIN_UNAVAILABLE", 52)
+                signed_probe = directory / "pin-unavailable.nrs"
+                command(sys.executable, "tools/signed-app.py", "sign", directory / "PIN_UNAVAILABLE.nra", key, signed_probe)
+                nrios.transact(fd, 3, signed_probe.read_bytes(), endpoint.timeout)
+                probe = nrios.transact(fd, 5, struct.pack("<I", 52), endpoint.timeout)
+                assert struct.unpack_from("<iBI", probe)[1:] == (1, 5303)
     print("Signed deployment: valid signatures, authenticity checks, rollback denial, and reboot passed")
 
 

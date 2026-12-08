@@ -518,3 +518,216 @@ fn gpio_configuration_recovers_cleanly_from_interrupted_flash_writes() {
         }
     }
 }
+
+#[test]
+fn boot_selection_ignores_every_interrupted_second_commit() {
+    use nrios_core::autostart::{Registry, Rule};
+    use nrios_core::store::Identity;
+    let a = Identity {
+        app_id: 1,
+        generation: 1,
+        tag: 123,
+    };
+    let b = Identity {
+        app_id: 2,
+        generation: 1,
+        tag: 321,
+    };
+    let ra = Rule { identity: a, retries: 1 };
+    let rb = Rule { identity: b, retries: 3 };
+    let mut flash = Flash::<4096>::new();
+    let mut registry = Registry::load(&mut flash, 0).unwrap();
+    assert_eq!(registry.selected([Some(a), Some(b)]), [None, None]);
+    registry.save(&mut flash, 0, [Some(ra), None]).unwrap();
+    for at in 0..4096 + 44 {
+        let mut torn = flash.clone();
+        let mut registry = Registry::load(&mut torn, 0).unwrap();
+        torn.interrupt_after = Some(at);
+        assert!(registry.save(&mut torn, 0, [None, Some(rb)]).is_err());
+        let registry = Registry::load(&mut torn, 0).unwrap();
+        let selection = registry.selected([Some(a), Some(b)]);
+        assert!(
+            selection == [Some(ra), None] || selection == [None, Some(rb)],
+            "cutoff {at}: {selection:?}"
+        );
+    }
+}
+
+#[test]
+fn autostart_identity_cannot_follow_update_or_reinstall() {
+    let mut scratch = [0; MAX_INSTALL];
+    let mut journal = Store::new(Flash::<4096>::new(), 0, REGION_LEN).unwrap();
+    let a = app(1, 1, 123);
+    journal.install(&a, &mut scratch).unwrap();
+    let first = journal.identities(&mut scratch).unwrap();
+    assert_eq!(first[0].unwrap().app_id, 1);
+    let mut flash = Flash::<4096>::new();
+    let mut registry = nrios_core::autostart::Registry::load(&mut flash, 0).unwrap();
+    registry.save(&mut flash, 0, first.map(|identity| identity.map(|identity| nrios_core::autostart::Rule { identity, retries: 2 }))).unwrap();
+    journal.install(&app(1, 2, 1), &mut scratch).unwrap();
+    assert_eq!(
+        registry.selected(journal.identities(&mut scratch).unwrap()),
+        [None, None]
+    );
+    journal.remove(1, &mut scratch).unwrap();
+    journal.install(&a, &mut scratch).unwrap();
+    let current = journal.identities(&mut scratch).unwrap();
+    assert_ne!(first, current);
+    assert_eq!(registry.selected(current), [None, None]);
+}
+
+#[test]
+fn legacy_boot_selection_upgrades_without_granting_retries() {
+    use nrios_core::autostart::{Registry, Rule};
+    use nrios_core::store::Identity;
+    let id = Identity { app_id: 7, generation: 1, tag: 123 };
+    let mut flash = Flash::<4096>::new();
+    let mut legacy = [0; 36];
+    legacy[..4].copy_from_slice(b"NRB1");
+    legacy[4..8].copy_from_slice(&5u32.to_le_bytes());
+    legacy[8..12].copy_from_slice(&id.app_id.to_le_bytes());
+    legacy[12..16].copy_from_slice(&id.generation.to_le_bytes());
+    legacy[16..20].copy_from_slice(&id.tag.to_le_bytes());
+    let crc = nrios_core::crc32(&legacy[..32]);
+    legacy[32..36].copy_from_slice(&crc.to_le_bytes());
+    flash.write(0, &legacy).unwrap();
+    let mut registry = Registry::load(&mut flash, 0).unwrap();
+    assert_eq!(registry.selected([Some(id), None]), [Some(Rule { identity: id, retries: 0 }), None]);
+    assert!(registry.save(&mut flash, 0, [Some(Rule { identity: id, retries: 4 }), None]).is_err());
+    let rule = Rule { identity: id, retries: 3 };
+    registry.save(&mut flash, 0, [Some(rule), None]).unwrap();
+    let registry = Registry::load(&mut flash, 0).unwrap();
+    assert_eq!(registry.selected([Some(id), None]), [Some(rule), None]);
+}
+
+#[test]
+fn managed_module_preferences_survive_every_interrupted_second_commit() {
+    use nrios_core::module_settings::{Registry, Settings};
+    let mut flash = Flash::<4096>::new();
+    let mut registry = Registry::load(&mut flash, 0).unwrap();
+    let before = Settings::decode([1, 0x77, 0x3c]).unwrap();
+    let after = Settings::decode([2, 0x76, 0x3d]).unwrap();
+    assert_eq!(registry.settings.bytes(), [3, 0x76, 0x3c]);
+    assert!(Settings::decode([4, 0x77, 0x3c]).is_none());
+    assert!(Settings::decode([0, 0x75, 0x3c]).is_none());
+    registry.save(&mut flash, 0, before).unwrap();
+    registry.save(&mut flash, 0, before).unwrap();
+    assert_eq!(registry.generation, 1);
+    for cut in 0..4096 + 16 {
+        let mut torn = flash.clone();
+        let mut registry = Registry::load(&mut torn, 0).unwrap();
+        torn.interrupt_after = Some(cut);
+        assert!(registry.save(&mut torn, 0, after).is_err());
+        let registry = Registry::load(&mut torn, 0).unwrap();
+        assert!(
+            registry.settings == before || registry.settings == after,
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn relabel_is_revision_checked_and_interrupted_writes_preserve_peer() {
+    let a = app(1, 1, 123);
+    let b = app(2, 1, 222);
+    let mut store = opened(Flash::<4096>::new());
+    let mut scratch = [0; MAX_INSTALL];
+    let mut replacement = [0; MAX_INSTALL];
+    store.install(&a, &mut scratch).unwrap();
+    store.install(&b, &mut scratch).unwrap();
+    let (token, metadata) = store.revision(1, &mut scratch).unwrap();
+    let invalid = store.rename_unsigned(token, b"    ", &mut scratch, &mut replacement);
+    assert_eq!(invalid, Err(Error::InvalidPackage(nrios_core::package::Error::Invalid)));
+    let same = &metadata.name[..metadata.name.iter().position(|byte| *byte == 0).unwrap_or(16)];
+    assert_eq!(store.rename_unsigned(token, same, &mut scratch, &mut replacement).unwrap(), Some(metadata));
+    assert_eq!(store.revision(1, &mut scratch).unwrap().0, token);
+    let baseline = store.into_flash();
+    for cut in 0..=4096 + a.len() + 20 {
+        let mut flash = baseline.clone();
+        flash.interrupt_after = Some(cut);
+        let mut store = opened(flash);
+        let write = store.rename_unsigned(token, b"New label", &mut scratch, &mut replacement);
+        let mut reboot = opened(store.into_flash());
+        let installed = reboot.load(1, &mut scratch).unwrap();
+        let name = &installed.metadata.name;
+        assert!(name == &metadata.name || &name[..9] == b"New label", "cutoff {cut}");
+        if write.is_ok() {
+            assert_eq!(&name[..9], b"New label");
+            assert!(reboot.rename_unsigned(token, b"Stale", &mut scratch, &mut replacement).unwrap().is_none());
+        }
+        let installed = reboot.load(1, &mut scratch).unwrap();
+        assert_eq!(installed.code, &a[48..]);
+        assert_eq!(installed.metadata.version, metadata.version);
+        assert_eq!(reboot.load(2, &mut scratch).unwrap().as_bytes(), b);
+    }
+}
+
+#[test]
+fn application_words_are_revision_scoped_and_write_attempts_are_bounded() {
+    use nrios_core::app_data::{Error, Registry, WRITES_PER_SLOT_PER_BOOT};
+    use nrios_core::store::Identity;
+    let a = Identity { app_id: 1, generation: 1, tag: 3 };
+    let b = Identity { app_id: 2, generation: 1, tag: 8 };
+    let replaced = Identity { generation: 2, ..a };
+    let mut flash = Flash::<4096>::new();
+    let mut data = Registry::load(&mut flash, 0).unwrap();
+    data.write(&mut flash, 0, 0, a, 0, Some(0)).unwrap();
+    assert_eq!(data.read(0, a, 0), Ok(Some(0)));
+    assert_eq!(data.read(0, replaced, 0), Ok(None));
+    assert_eq!(data.read(1, a, 0), Ok(None));
+    assert_eq!(data.read(0, b, 0), Ok(None));
+    assert_eq!(data.read(0, a, 4), Err(Error::Invalid));
+    data.write(&mut flash, 0, 1, b, 0, Some(22)).unwrap();
+    let after_write = flash.data.clone();
+    for _ in 0..10 {
+        data.write(&mut flash, 0, 0, a, 0, Some(0)).unwrap();
+        data.write(&mut flash, 0, 0, a, 1, None).unwrap();
+    }
+    assert_eq!(flash.data, after_write);
+    for value in 1..WRITES_PER_SLOT_PER_BOOT {
+        data.write(&mut flash, 0, 0, a, 0, Some(value.into())).unwrap();
+    }
+    assert_eq!(data.write(&mut flash, 0, 0, a, 0, Some(99)), Err(Error::Quota));
+    assert_eq!(data.write(&mut flash, 0, 0, replaced, 0, Some(99)), Err(Error::Quota));
+    data.write(&mut flash, 0, 1, b, 0, Some(23)).unwrap();
+    let mut reboot = Registry::load(&mut flash, 0).unwrap();
+    assert_eq!(reboot.read(0, a, 0), Ok(Some(3)));
+    reboot.write(&mut flash, 0, 0, replaced, 1, Some(12)).unwrap();
+    assert_eq!(reboot.read(0, a, 0), Ok(None));
+    assert_eq!(reboot.read(0, replaced, 0), Ok(None));
+    assert_eq!(reboot.read(0, replaced, 1), Ok(Some(12)));
+    assert_eq!(reboot.read(1, b, 0), Ok(Some(23)));
+}
+
+#[test]
+fn interrupted_application_data_commit_preserves_peer_and_charges_attempts() {
+    use nrios_core::app_data::{Error, Registry};
+    use nrios_core::store::Identity;
+    let a = Identity { app_id: 1, generation: 1, tag: 61 };
+    let b = Identity { app_id: 2, generation: 1, tag: 62 };
+    let mut flash = Flash::<4096>::new();
+    let mut data = Registry::load(&mut flash, 0).unwrap();
+    data.write(&mut flash, 0, 0, a, 2, Some(100)).unwrap();
+    data.write(&mut flash, 0, 1, b, 0, Some(200)).unwrap();
+    for cut in 0..=(4096 + 76) {
+        let mut torn = flash.clone();
+        let mut data = Registry::load(&mut torn, 0).unwrap();
+        torn.interrupt_after = Some(cut);
+        let result = data.write(&mut torn, 0, 0, a, 2, Some(101));
+        let reboot = Registry::load(&mut torn, 0).unwrap();
+        let value = reboot.read(0, a, 2).unwrap();
+        assert!(matches!(value, Some(100 | 101)), "cutoff {cut}: {value:?}");
+        if result.is_ok() { assert_eq!(value, Some(101)); }
+        assert_eq!(reboot.read(1, b, 0), Ok(Some(200)));
+    }
+    let mut data = Registry::load(&mut flash, 0).unwrap();
+    for _ in 0..4 {
+        flash.interrupt_after = Some(0);
+        assert_eq!(data.write(&mut flash, 0, 0, a, 2, Some(999)), Err(Error::Io));
+    }
+    flash.interrupt_after = None;
+    assert_eq!(data.write(&mut flash, 0, 0, a, 2, Some(999)), Err(Error::Quota));
+    assert_eq!(data.read(0, a, 2), Ok(Some(100)));
+    data.write(&mut flash, 0, 1, b, 0, None).unwrap();
+    assert_eq!(Registry::load(&mut flash, 0).unwrap().read(1, b, 0), Ok(None));
+}

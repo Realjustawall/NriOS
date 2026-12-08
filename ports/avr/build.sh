@@ -3,9 +3,15 @@ set -eu
 cd "$(dirname "$0")/../.."
 avr_cc="${AVR_GCC:-avr-gcc}"
 avr_copy="${AVR_OBJCOPY:-avr-objcopy}"
+case "$#:$*" in
+    0:) set -- atmega328p atmega2560 ;;
+    1:atmega328p|1:atmega2560) ;;
+    *) printf '%s\n' "Usage: $0 [atmega328p|atmega2560]" >&2; exit 2 ;;
+esac
+models="$*"
 mkdir -p build/avr
 python3 ports/common/generate-font.py --progmem ports/common/font8x8.rs build/avr/ssd1306_font.h
-for model in atmega328p atmega2560; do
+for model in $models; do
     case "$model" in
         atmega328p)
             boot0=0x7000 boot1=0x7800 boot2=0x7c00 boot3=0x7e00 arch=2 ;;

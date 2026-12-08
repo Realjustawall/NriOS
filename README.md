@@ -2,6 +2,8 @@
 
 NriOS is a Rust operating system project for independently installed native microcontroller applications, with the NriOS Studio desktop application.
 
+The [original-spec coverage checklist](docs/spec-coverage.md) separates verified implementations from the remaining work.
+
 ## Verified targets
 
 | Target | Simulator | Verified workflow |
@@ -12,6 +14,7 @@ NriOS is a Rust operating system project for independently installed native micr
 | ESP32-S3 LX7 | Espressif Xtensa QEMU | Native call0 packages, two time-sliced tasks, fault recovery, ROM boot from emulated SPI flash, and a two-slot persistent journal |
 | ATmega328P and ATmega2560 | simavr | Two time-sliced AVR apps, persistent flash installation and update/removal, EEPROM-backed Arduino GPIO settings, PWM, ADC, SPI, I²C, BME280 and SSD1306 |
 | STM32F100RB | QEMU STM32VLDISCOVERY | Cortex-M3 Thumb lifecycle, two time-sliced tasks, and HardFault recovery. Module fixture exercises SPI2, ADC and I²C timeout handling, and subsequent native scheduling. Host register tests cover PWM and ADC setup |
+| STM32F205 Netduino2 | QEMU Netduino2 only | Two trusted native Thumb tasks in a volatile app store, fault recovery, and a separate read-only boot probe |
 | STM32F405 on Olimex STM32-H405 | QEMU Cortex-M4 | Native lifecycle, two time-sliced tasks, fault recovery, Ed25519 and MPU together. A separate module fixture exercises SPI, PWM, ADC and I²C requests. A host line model exercises GPIO I²C and BME280 compensation |
 | Raspberry Pi Pico (RP2040) | rp2040js 1.4.3 | Cortex-M0+ Thumb apps, two time-sliced tasks, GPIO, PWM commands, and ADC. Board UF2 builds |
 | Raspberry Pi Pico 2 (RP2350 ARM) | QEMU MPS2 AN505 CPU fixture | Cortex-M33 native app lifecycle and scheduler verified. Board UF2 builds with UART0, GPIO, PWM, and ADC for hardware validation |
@@ -29,9 +32,249 @@ cd /workspace/NriOS
 tools/run-studio.sh
 ```
 
-Open an existing source file or start from a Rust, C, C++, or Assembly template. Build validates and packages the target-native ELF into a `.nra` file under `build/studio/packages/`. Save and Build are available with Ctrl/Cmd+S and Ctrl/Cmd+B. Select the target before building. ESP32-C3, ESP32-C6, STM32F100RB, STM32F405, RP2040, and RP2350 ARM support the demonstrated Rust, C, C++, and Assembly templates. The AVR targets use AVR-GCC for the C, C++, and Assembly templates. Configure compiler executable paths, theme, accent, interface scale, and editor font in Preferences.
+From a normal checkout with the Rust toolchain installed, run `cargo run --locked --release -p nrios-studio -- .` in the repository root to launch Studio without relying on the workspace-specific path above.
+
+Open an existing source file or start from a Rust, C, C++, or Assembly template. Build validates and packages the target-native ELF into a `.nra` file under `build/studio/packages/`. Save and Build are available with Ctrl/Cmd+S and Ctrl/Cmd+B. With **Auto target** enabled (the default), **Build app** uses the processor reported by the connected firmware. Without a connection or bootloader detection result, it uses the target selected in the editor. Turn off Auto target to cross-compile for a different processor while connected. ESP32-C3, ESP32-C6, STM32F100RB, STM32F405, RP2040, and RP2350 ARM support the demonstrated Rust, C, C++, and Assembly templates. The AVR targets use AVR-GCC for the C, C++, and Assembly templates. Configure compiler executable paths, theme, accent, interface scale, and editor font in Preferences.
+
+For an ESP32, ESP32-C3, ESP32-C6 or ESP32-S3 without running NriOS firmware, put the board in serial download mode, select its serial interface on the Device page, and choose **Detect ESP bootloader**. Use espflash 4.7 on PATH (or set `ESPFLASH` to its executable). The probe reads the chip type without flashing. Auto target uses the result for that interface until a live NriOS handshake supplies the target instead. Select the target manually on boards with no supported probe.
+
+**Build firmware** generates the development system image for the same selected processor; it never uploads to a physical device. The ESP32 LX6 and ESP32-S3 presets generate direct-boot QEMU ELF files; use the separate boot-image instructions below for those chips. The other recipes generate their board images under `build/`. Firmware recipes need the board toolchain and a POSIX shell; set `NRIOS_SHELL` to a shell executable if `sh` is not on PATH (for example Git for Windows' `sh.exe`). A build can also be run without opening the GUI:
+
+```sh
+cargo run --locked -p nrios-studio -- --build-firmware 6
+```
+
+Architecture ID 6 builds the RP2040 image; the full ID table is in [the protocol documentation](docs/protocol.md). Installation validates the package using fresh device information before sending an install command. For signed-only firmware, sign the built package and import it on the Device page; signature verification stays on the device.
 
 Use Device & applications to scan or enter a serial interface, or connect to a local QEMU UART. The device handshake supplies hardware and ABI information. Install a package produced by the editor or load an existing `.nra` package. Each device application can be run to completion or removed individually. The ESP32-C3 task panel also starts and stops scheduled apps and displays trap information. The activity pane shows diagnostics and native execution events and can export a text log. The GPIO page shows only pins the connected firmware advertises. Applying configuration writes the device registry; toggling an active output affects only the running level.
+
+On current RV32 firmware, **Fault retries for next start** enables at most
+three retries after native faults. It defaults to zero. Read the resulting
+counts from Task diagnostics. **Export .nra** copies the exact installed
+binary to `build/exports/` on development firmware; it does not recover
+source code. Signed deployment policies deny this operation.
+
+```sh
+python3 tools/nrios.py start --emulator-port 5555 1 --restarts 2
+python3 tools/nrios.py recovery --emulator-port 5555
+python3 tools/nrios.py export --emulator-port 5555 1 copy.nra
+```
+
+ESP32-C3/C6 development builds with a `nrios-boot` partition support
+**Enable autostart** in Studio. The selection binds to the exact installed
+revision. It does not carry forward to an update or reinstall. Use
+`autostart-skip` within the 3-second pending window to skip one boot without
+changing future selections. Older partition tables continue to work without
+this optional feature. Do not write a merged factory image over an existing
+device as a way to add the partition; preserving installed apps requires a
+reviewed migration and backup. This feature has no signed-production or
+physical-board certification.
+
+```sh
+python3 tools/nrios.py autostart --emulator-port 5555
+python3 tools/nrios.py autostart-set --emulator-port 5555 1 on
+python3 tools/nrios.py autostart-skip --emulator-port 5555
+```
+
+On ESP32-C3/C6 development firmware, an already-selected autostart app can
+also opt into 0–3 fault retries per boot. In Studio choose **Boot retries**
+beside that app, or use `nrios.py boot-retries` and
+`nrios.py boot-retries-set <id> <limit>` with the usual connection options.
+The count belongs to that exact installed revision. It never follows an
+update or reinstall, does not alter ordinary manual starts, and does not
+retry runtime budget expiry. Skip still cancels the current boot without
+erasing the selection. Older selections load with a retry limit of zero.
+
+On ESP32-C3/C6 development firmware, native apps can use the SDK to
+claim an exclusive output on GPIO3 or GPIO10. A pin already used by the
+management GPIO configuration, PWM, or another task is not granted.
+Studio's **GPIO & modules → Refresh pin owners** and
+`python3 tools/nrios.py pin-owners --emulator-port 5555` show the current owner.
+Pin leases are volatile and are cleaned up when an app ends or is stopped.
+See the [protocol reference](docs/protocol.md) for mode limits and the
+trusted-code caveat.
+
+ESP32-C3/C6 native tasks can also lease individual I²C addresses and the
+board's single fixed SPI chip select in development firmware. A leased
+endpoint rejects other tasks and management-module transactions until
+released. Different I²C addresses can be used by separate tasks, with
+transactions serialized by the kernel. See **GPIO & modules → Refresh owners**
+and `python3 tools/nrios.py bus-owners --emulator-port 5555`. These operations
+are capped and disabled in signed firmware.
+
+For ESP32-C3/C6 development firmware with a `nrios-module` partition,
+**GPIO & modules → Save module settings** keeps the selected BME280 and
+SSD1306 addresses and enabled state across a restart. **Read saved sensor**
+and **Update saved display** use those on-device preferences. Saving does not
+probe hardware, write to either peripheral, or transmit sensor data. The
+existing explicit-address controls still work. Do not write a merged factory
+image over an existing board just to add the partition; preserving installed
+apps requires a reviewed migration and backup.
+
+```sh
+python3 tools/nrios.py module-settings --emulator-port 5555
+python3 tools/nrios.py module-set --emulator-port 5555 --bme280 0x77 --ssd1306 0x3d
+python3 tools/nrios.py bme280-saved --emulator-port 5555
+python3 tools/nrios.py ssd1306-saved --emulator-port 5555 Ready
+```
+
+### Multi-file native applications in Studio
+
+For a supported target in the table above, enter a manifest path such as
+`apps/my-app/nrios-project.json` in the Code editor. **New C/C++ project**
+creates a template in a new directory without replacing existing files.
+**Open project** loads an existing manifest. Select its sources and headers
+on the **Project files** row. Save application name, ID, version, or stack
+changes with **Save project metadata** before building.
+
+```json
+{
+  "schema": 1,
+  "name": "MyApp",
+  "id": 61,
+  "version": 1,
+  "stack": 512,
+  "sources": ["main.c", "value.cpp"],
+  "headers": ["value.h"]
+}
+```
+
+Studio compiles translations separately, links them into one native app, and
+validates the target and ABI. Files must be inside the project, with at most
+16 sources and headers total. No arbitrary compiler flags, build commands,
+dependencies, or firmware image are included in the manifest. Existing
+single-file workflows still work. **Build & install** deploys the app to a
+matching development device without rewriting its firmware. An installed app
+with the same ID and name is updated; a different name using that ID is rejected.
+Use a distinct ID for each app.
+
+On ESP32-C3/C6 with scheduler support, the Editor can start, pause, resume
+or stop the exact installed project without uploading edits. Refresh device
+status to check the latest state. STM32 and RP-series build and install do
+not imply support for these four Editor task controls.
+
+For automated builds:
+
+```sh
+cargo run --locked -p nrios-studio -- --build-project 1 apps/my-app/nrios-project.json
+```
+
+Architecture IDs: ESP32-C3 1, ATmega328P 2, ATmega2560 3, STM32F100RB 4,
+ESP32-C6 5, RP2040 6, STM32F405 7, ESP32 Xtensa 8, ESP32-S3 9,
+RP2350 ARM 10, RP2350 RISC-V 11, and STM32F205 Netduino2 QEMU 15. Studio uses Clang/LLD for ARM and
+RISC-V, AVR-GCC for ATmega, and the matching Espressif GCC for Xtensa.
+AVR app calls must remain relocatable between flash slots. Xtensa projects
+use direct call0 for helpers; taking the absolute address of an app helper
+is not supported. The compiler, target and package checks remain in effect.
+
+A project can declare up to eight direct native-app dependencies via the
+**Direct app dependencies** editor or the optional manifest field below.
+Versions are app version integers, with inclusive bounds; omit
+`max_version` for no upper bound. Save project metadata after editing.
+
+```json
+"dependencies": [
+  {"id": 62, "min_version": 1, "max_version": 2}
+]
+```
+
+Studio checks the connected device again immediately before installing a
+project, and refuses a missing or incompatible dependency. It neither
+downloads nor changes peer applications. This is a Studio deployment check,
+not firmware runtime enforcement: raw `.nra` files do not carry the
+declarations, and changes made later to other apps are not blocked.
+
+Use **Transitive dependency preflight** to check a dependency tree against
+an explicit local catalog, optionally comparing installed revisions on a
+connected device. This is separate from deployment and makes no device
+changes. See the [catalog format and CLI examples](docs/spec-coverage.md#transitive-studio-dependency-preflight).
+
+To move editable sources to another computer, open **Transfer project
+sources** and export a new `.nrproj` file. Import it into a new directory and
+review the sources before building. Import does not run code, build, install
+or store source on a board. Existing files are not replaced. The versioned
+bundle contains app metadata and declared UTF-8 C/C++ sources and headers
+only, not native binaries or undeclared project files. Review declared
+files for secrets before sharing. File
+names must be portable across Windows and Linux.
+
+```sh
+nrios-studio --export-project apps/my-app/nrios-project.json my-app.nrproj
+nrios-studio --import-project my-app.nrproj apps/restored-app
+```
+
+ESP32-C3/C6 development firmware with the `nrios-data` partition offers
+four optional 32-bit words per installed app. Native C apps use
+`nrios_data_get`, `nrios_data_set`, and `nrios_data_remove` from
+`sdk/nrios_riscv.h`. Writes are journaled and each slot has four write
+attempts per boot; unchanged values do not consume quota. Data persists
+across a reboot for the same installed revision and does not transfer on
+update, rename, or reinstall. This is a small settings store, not a
+filesystem, not a secure-erasure feature, and not for time-sensitive or
+frequent writes. Older flash layouts and signed profiles do not expose it.
+
+On ESP32-C3/C6 development firmware, use **Rename** on a stopped app to
+change its installed label without recompiling it. This keeps the app ID,
+version and executable bytes but changes its exact package identity.
+Autostart and boot retries will not follow the renamed revision, and the
+local Studio project manifest is not changed. Update the manifest explicitly
+if you want the source project to refer to the renamed installation.
+Signed firmware does not offer this action.
+
+```sh
+python3 tools/nrios.py rename --emulator-port 5555 1 "New label"
+```
+
+In **Device & applications → Native app backup**, save the exact installed
+development app set to a new `.nrbk` file on supported ESP32-C3/C6 devices.
+Inspect or extract the native `.nra` files offline. The restore preview reads
+a destination inventory and reports incompatible targets, occupied IDs and
+slot limits; it does not install or remove anything. The backup excludes
+source, settings and full-device flash. Device export must be available;
+signed firmware does not allow this backup. Keep the device unchanged during
+capture; the double export detects changes but does not lock other clients.
+
+```sh
+nrios-studio --backup-apps qemu:5555 device.nrbk
+nrios-studio --inspect-backup device.nrbk
+nrios-studio --extract-backup device.nrbk restored-packages
+nrios-studio --plan-restore device.nrbk qemu:5555
+```
+
+In **Device & applications → First-install preview**, inspect a merged
+ESP32-C3/C6 image after selecting the processor. Studio checks the image
+headers, ESP segment checksums and SHA-256 digests, the exact 4 MiB size, and
+the canonical partition-table sector from `firmware/partitions.csv`. The
+preview gives the affected regions and marks any target evidence as manual,
+a prior ESP ROM probe, or a connected NriOS report. It does not read existing
+flash contents, authenticate the image, verify eFuses, reset, erase, or
+write a board. A whole-image write would overwrite existing application and
+configuration storage. Back up authorized data and verify the exact board
+and boot compatibility before any deployment.
+
+```sh
+nrios-studio --plan-install 1 build/nrios-esp32c3.bin
+nrios-studio --plan-install 5 build/nrios-esp32c6.bin
+```
+
+Format references: [ESP image headers and integrity fields](https://docs.espressif.com/projects/esptool/en/latest/esp32c3/advanced-topics/firmware-image-format.html)
+and [ESP32-C6 partition tables](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-guides/partition-tables.html).
+
+In **Board pin map**, choose an exact non-wireless Raspberry Pi Pico or
+Pico 2 variant. The top view shows physical header numbers on the left and
+right, separately from GPIO identifiers. Select a pin for a documented
+subset of alternate functions or its power/control/reference classification.
+A matching firmware report overlays only actual reported roles; the board
+model is never inferred from the processor. This page is read-only and does
+not configure any pins. See Raspberry Pi’s [official pinout](https://pip-assets.raspberrypi.com/categories/1005-raspberry-pi-pico-2/documents/RP-008301-DS-1-Pico-2-Pinout.pdf)
+and [Pico board specifications](https://www.raspberrypi.com/documentation/microcontrollers/pico-series.html).
+
+The **Resources & storage** page shows the last device report. Refresh to
+read occupied/free native-app slots, each installed app’s executable bytes
+and declared stack budget, and the reported owners of managed GPIO and bus
+endpoints. Chip flash/SRAM totals and the firmware registry region are
+listed separately. These values are not free-flash or actual stack-use
+measurements; a port that does not report ownership is labeled accordingly.
 
 Select **Record activity** in the activity pane to write new Studio messages as timestamped JSON lines under `build/studio/logs/`. Each recording has its own file. On a connected target that exposes task status, Studio also samples the scheduler once per second while recording and captures changes in state, exit code, fault details, and the most recent event. Device commands take priority, and short-lived transitions between samples may be missed. If sampling fails, **Refresh** or a new recording resumes it. **Stop recording** closes the file.
 
@@ -44,7 +287,7 @@ qemu-system-esp-riscv32 -M esp32c3 -display none -monitor none \
   -serial tcp:127.0.0.1:5555,server=on,wait=off
 ```
 
-Select **Local QEMU** in Studio and use port 5555. Development firmware requires trusted applications and operators. The Firmware debugger panel attaches to a local GDB stub using the matching ELF and supports registers, a backtrace, instruction stepping, breakpoints, halt, and continue. Start the emulator with the extra options `-S -gdb tcp:127.0.0.1:3333` to hold it for the debugger. Continue execution before connecting the UART management panel.
+Select **Local QEMU** in Studio and use port 5555. Development firmware requires trusted applications and operators. The Firmware debugger panel attaches to a local GDB stub using the matching ELF and supports registers, a backtrace, instruction and source-line stepping, hardware file-and-line breakpoints, halt, and continue. Source navigation needs the matching ELF with DWARF; see [local source debugging](docs/spec-coverage.md#local-emulator-source-debugger). Start the emulator with the extra options `-S -gdb tcp:127.0.0.1:3333` to hold it for the debugger. Continue execution before connecting the UART management panel.
 
 For a Cortex-M, Xtensa or RISC-V application built in Studio, keep the matching build selected and use **Run**. If upgraded firmware reports a fault within that application's code image, Studio uses the retained debug ELF and `llvm-addr2line` to show the source file, line, and function alongside the raw PC in Activity. **Locate last fault** in Task diagnostics can resolve a previously recorded background fault. Studio checks the app ID, version, and code CRC32 before using the symbols. Configure the addr2line executable in Preferences when it is outside PATH.
 
@@ -322,6 +565,19 @@ python3 tools/nrios.py i2c-transfer --port /dev/ttyUSB0 0x50 --write "10" --read
 ```
 
 The simavr fixture covers read, write, repeated START, final-byte NACK, missing acknowledgements, and recovery after an injected timeout or arbitration loss. Electrical behavior and timing on a physical board remain unverified. The BME280 and SSD1306 modules use the same Arduino I²C pins. [BME280 setup](#bme280-environmental-module) · [SSD1306 setup](#ssd1306-status-display)
+
+## STM32F205 Netduino2 (QEMU only)
+
+```sh
+ports/stm32f205/build.sh
+python3 tests/stm32f205_qemu.py --qemu qemu-system-arm --studio
+```
+
+The build produces `nrios-probe-qemu.elf` (read-only INFO) and
+`nrios-qemu.elf` (two trusted native slots in RAM) under `build/stm32f205/`.
+Use the `netduino2` QEMU model, not an actual board. Its flash capacity
+differs from the physical part and the port does not implement physical
+bring-up or persistence. See [the verified coverage](docs/spec-coverage.md#stm32f205-netduino2-simulator-coverage).
 
 ## STM32F100RB
 

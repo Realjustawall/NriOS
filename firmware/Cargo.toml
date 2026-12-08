@@ -6,9 +6,17 @@ rust-version.workspace = true
 
 [features]
 default = ["esp32c3"]
-esp32c3 = ["esp-hal/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3"]
-esp32c6 = ["esp-hal/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-storage/esp32c6"]
+c3-c6-firmware = []
+esp32c3 = ["c3-c6-firmware", "esp-hal/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3"]
+esp32c6 = ["c3-c6-firmware", "esp-hal/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-storage/esp32c6"]
+esp32p4 = ["esp-hal/esp32p4", "esp-bootloader-esp-idf/esp32p4", "esp-storage/esp32p4"]
+p4-clic-selftest = ["esp32p4"]
+p4-storage-selftest = ["esp32p4"]
+p4-lifecycle-selftest = ["p4-storage-selftest"]
 signed-apps = ["dep:ed25519-dalek"]
+persist-faults = []
+app-event-stream = []
+qemu-app-debug = []
 
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false, features = ["fast"] }
@@ -21,5 +29,13 @@ esp-storage = { version = "=0.10.0", features = ["embedded-storage"] }
 [[bin]]
 name = "nrios-esp32c3"
 path = "src/main.rs"
+required-features = ["c3-c6-firmware"]
+test = false
+bench = false
+
+[[bin]]
+name = "nrios-esp32p4"
+path = "src/p4.rs"
+required-features = ["esp32p4"]
 test = false
 bench = false

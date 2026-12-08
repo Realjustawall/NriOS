@@ -203,6 +203,72 @@ fn command(
             metadata(installed, out);
             Ok(30)
         }
+        (protocol::TASK_START_WEIGHTED, []) => {
+            out[..3].copy_from_slice(&[
+                nrios_core::kernel::MIN_WEIGHT,
+                nrios_core::kernel::MAX_WEIGHT,
+                nrios_core::kernel::MAILBOX_CAPACITY as u8,
+            ]);
+            Ok(3)
+        }
+        (protocol::TASK_START_WEIGHTED, [a, b, c, d, weight]) => {
+            if !nrios_core::kernel::valid_weight(*weight) {
+                return Err(3);
+            }
+            if PROTECTED && !scheduler.isolated() {
+                return Err(18);
+            }
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            let package = store.load(id, work)?;
+            scheduler.start_weighted(package, *weight).ok_or(12u8)?;
+            Ok(tasks(scheduler, out))
+        }
+        (protocol::TASK_START_RECOVERABLE, []) => {
+            out[0] = nrios_core::kernel::MAX_RESTARTS;
+            Ok(1)
+        }
+        (protocol::TASK_START_RECOVERABLE, [a, b, c, d, weight, restarts]) => {
+            if !nrios_core::kernel::valid_weight(*weight)
+                || *restarts > nrios_core::kernel::MAX_RESTARTS
+            {
+                return Err(3);
+            }
+            if PROTECTED && !scheduler.isolated() {
+                return Err(18);
+            }
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            let package = store.load(id, work)?;
+            scheduler
+                .start_recoverable(package, *weight, *restarts)
+                .ok_or(12u8)?;
+            Ok(tasks(scheduler, out))
+        }
+        (op @ (protocol::TASK_PAUSE | protocol::TASK_RESUME), [a, b, c, d]) => {
+            if op == protocol::TASK_RESUME && PROTECTED && !scheduler.isolated() {
+                return Err(18);
+            }
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            let changed = if op == protocol::TASK_PAUSE {
+                scheduler.pause(id)
+            } else {
+                scheduler.resume(id)
+            };
+            changed.then(|| tasks(scheduler, out)).ok_or(8)
+        }
+        (protocol::EXPORT_PACKAGE, []) => {
+            if SIGNED {
+                return Err(13);
+            }
+            out[0] = 1;
+            Ok(1)
+        }
+        (protocol::EXPORT_PACKAGE, [a, b, c, d, lo, hi]) => {
+            if SIGNED {
+                return Err(13);
+            }
+            let package = store.load(u32::from_le_bytes([*a, *b, *c, *d]), work)?;
+            protocol::export_page(&package, u16::from_le_bytes([*lo, *hi]), out)
+        }
         (protocol::TASK_LIST, []) => Ok(tasks(scheduler, out)),
         (
             op @ (protocol::REMOVE | protocol::RUN | protocol::TASK_START | protocol::TASK_STOP),
@@ -242,6 +308,11 @@ fn command(
             | protocol::RUN
             | protocol::TASK_LIST
             | protocol::TASK_START
+            | protocol::TASK_START_WEIGHTED
+            | protocol::TASK_START_RECOVERABLE
+            | protocol::EXPORT_PACKAGE
+            | protocol::TASK_PAUSE
+            | protocol::TASK_RESUME
             | protocol::TASK_STOP
             | protocol::SECURITY_INFO,
             _,

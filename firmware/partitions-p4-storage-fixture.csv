@@ -1,0 +1,4 @@
+# ESP32-P4 QEMU storage fixture only, not a production partition map.
+# Name, Type, SubType, Offset, Size, Flags
+factory, app, factory, 0x10000, 0x100000,
+nrios-p4-fixture, 0x40, 0x00, 0x110000, 0x4000,

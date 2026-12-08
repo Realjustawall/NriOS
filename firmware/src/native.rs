@@ -6,7 +6,7 @@ use esp_hal::timer::{OneShotTimer, systimer::Alarm};
 #[path = "../../ports/common/riscv/scheduler.rs"]
 mod shared;
 
-pub use shared::Access;
+pub use shared::{Access, TaskIo};
 pub type Scheduler = shared::Scheduler<EspTimer>;
 
 pub struct EspTimer(OneShotTimer<'static, Blocking>);

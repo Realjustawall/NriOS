@@ -11,6 +11,8 @@ pub const ARCH_ESP32_XTENSA: u16 = 8;
 pub const ARCH_ESP32_S3: u16 = 9;
 pub const ARCH_RP2350_ARM: u16 = 10;
 pub const ARCH_RP2350_RISCV: u16 = 11;
+/// Netduino2 QEMU only; IDs 12–14 are allocated to serial probes.
+pub const ARCH_STM32F205_QEMU: u16 = 15;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Target {
@@ -19,6 +21,7 @@ pub enum Target {
     Atmega328p,
     Atmega2560,
     Stm32f100rb,
+    Stm32f205Qemu,
     Esp32C6,
     Rp2040,
     Stm32f405,
@@ -35,6 +38,7 @@ impl Target {
             ARCH_ATMEGA328P => Some(Self::Atmega328p),
             ARCH_ATMEGA2560 => Some(Self::Atmega2560),
             ARCH_STM32F100RB => Some(Self::Stm32f100rb),
+            ARCH_STM32F205_QEMU => Some(Self::Stm32f205Qemu),
             ARCH_ESP32_C6 => Some(Self::Esp32C6),
             ARCH_RP2040 => Some(Self::Rp2040),
             ARCH_STM32F405 => Some(Self::Stm32f405),
@@ -52,6 +56,7 @@ impl Target {
             Self::Atmega328p => ARCH_ATMEGA328P,
             Self::Atmega2560 => ARCH_ATMEGA2560,
             Self::Stm32f100rb => ARCH_STM32F100RB,
+            Self::Stm32f205Qemu => ARCH_STM32F205_QEMU,
             Self::Esp32C6 => ARCH_ESP32_C6,
             Self::Rp2040 => ARCH_RP2040,
             Self::Stm32f405 => ARCH_STM32F405,
@@ -73,14 +78,14 @@ impl Target {
             | Self::Rp2350Arm
             | Self::Rp2350Riscv => (MAX_CODE, MAX_STACK),
             Self::Atmega328p | Self::Atmega2560 => (384, 256),
-            Self::Stm32f100rb => (768, 512),
+            Self::Stm32f100rb | Self::Stm32f205Qemu => (768, 512),
         }
     }
 
     pub const fn is_thumb(self) -> bool {
         matches!(
             self,
-            Self::Stm32f100rb | Self::Stm32f405 | Self::Rp2040 | Self::Rp2350Arm
+            Self::Stm32f100rb | Self::Stm32f205Qemu | Self::Stm32f405 | Self::Rp2040 | Self::Rp2350Arm
         )
     }
 
@@ -94,6 +99,7 @@ impl Target {
             Self::Atmega328p => "ATmega328P · AVR5",
             Self::Atmega2560 => "ATmega2560 · AVR6",
             Self::Stm32f100rb => "STM32F100RB · Cortex-M3",
+            Self::Stm32f205Qemu => "STM32F205 · Netduino2 (QEMU only)",
             Self::Esp32C6 => "ESP32-C6 · RV32IMAC",
             Self::Rp2040 => "RP2040 · Cortex-M0+",
             Self::Stm32f405 => "STM32F405 · Cortex-M4",
@@ -144,31 +150,69 @@ pub struct Metadata {
 pub struct Package<'a> {
     pub metadata: Metadata,
     pub code: &'a [u8],
+    raw: &'a [u8],
 }
 
 impl<'a> Package<'a> {
+    /// Original validated inner NRA1 package, never a signing envelope.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    /// Development export revision marker. Omit the embedded CRCs so the
+    /// marker is not determined by the CRC residue of those fields.
+    pub fn export_tag(&self) -> u32 {
+        crate::crc32_parts([&self.raw[..40], self.code])
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         Self::parse_for(bytes, Target::Esp32C3)
     }
 
     pub fn parse_for(bytes: &'a [u8], target: Target) -> Result<Self, Error> {
+        let (max_code, max_stack) = target.limits();
+        Self::parse_layout(
+            bytes,
+            target.architecture(),
+            max_code,
+            max_stack,
+            if target.is_xtensa() { 4 } else { 2 },
+        )
+    }
+
+    /// Validate stored data for the ESP32-P4 flash fixture. This does not
+    /// authorize executing a binary or register P4 as a supported target.
+    pub fn parse_esp32p4_fixture(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_layout(
+            bytes,
+            crate::protocol::ARCH_ESP32_P4,
+            MAX_CODE,
+            MAX_STACK,
+            2,
+        )
+    }
+
+    fn parse_layout(
+        bytes: &'a [u8],
+        architecture: u16,
+        max_code: usize,
+        max_stack: usize,
+        entry_alignment: u16,
+    ) -> Result<Self, Error> {
         if bytes.len() < HEADER_LEN || &bytes[..4] != b"NRA1" {
             return Err(Error::Invalid);
         }
         if crc32(&bytes[..44]) != le32(bytes, 44) {
             return Err(Error::Integrity);
         }
-        if le16(bytes, 4) != target.architecture() || le16(bytes, 6) != ABI || le16(bytes, 22) != 0
-        {
+        if le16(bytes, 4) != architecture || le16(bytes, 6) != ABI || le16(bytes, 22) != 0 {
             return Err(Error::Incompatible);
         }
-        let (max_code, max_stack) = target.limits();
         let code = &bytes[HEADER_LEN..];
         let id = le32(bytes, 8);
         let version = le32(bytes, 12);
         let code_len = le16(bytes, 16);
         let entry = le16(bytes, 18);
-        let entry_alignment = if target.is_xtensa() { 4 } else { 2 };
         let stack = le16(bytes, 20);
         let mut name = [0; 16];
         name.copy_from_slice(&bytes[24..40]);
@@ -203,6 +247,7 @@ impl<'a> Package<'a> {
                 name,
             },
             code,
+            raw: bytes,
         })
     }
 }

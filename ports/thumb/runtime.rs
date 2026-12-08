@@ -75,7 +75,7 @@ global_asm!(
     include_str!("context.S"),
     fault_status = const matches!(
         TARGET,
-        package::Target::Stm32f100rb | package::Target::Stm32f405 | package::Target::Rp2350Arm
+        package::Target::Stm32f100rb | package::Target::Stm32f205Qemu | package::Target::Stm32f405 | package::Target::Rp2350Arm
     ) as u8,
     uart_cr1 = const UART_CR1,
     protected = const cfg!(feature = "protected-mpu") as u8,
@@ -291,7 +291,8 @@ impl AppImage {
     }
 
     fn fault_location(&self, index: usize, id: u32, pc: u32) -> Option<protocol::FaultLocation> {
-        let base = unsafe { addr_of_mut!(ARENAS.code).cast::<CodeArena>().add(index) }.addr() as u32;
+        let base =
+            unsafe { addr_of_mut!(ARENAS.code).cast::<CodeArena>().add(index) }.addr() as u32;
         let offset = pc.checked_sub(base)?;
         (offset < u32::from(self.code_len)).then_some(protocol::FaultLocation {
             app_id: id,

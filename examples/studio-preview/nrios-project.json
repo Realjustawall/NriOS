@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": 61,
+  "version": 1,
+  "stack": 128,
+  "name": "Preview app",
+  "sources": ["main.c", "value.cpp"],
+  "headers": ["value.h"]
+}

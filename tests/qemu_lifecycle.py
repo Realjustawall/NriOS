@@ -24,7 +24,7 @@ from stm32_lifecycle import native_package
 
 
 @contextlib.contextmanager
-def boot(qemu, flash, model="esp32c3", *, instruction_timing=False, stack_probe=None, efuse=None):
+def boot(qemu, flash, model="esp32c3", *, instruction_timing=False, stack_probe=None, efuse=None, debugger_port=None):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -42,6 +42,10 @@ def boot(qemu, flash, model="esp32c3", *, instruction_timing=False, stack_probe=
         command.extend(["-icount", "shift=3,sleep=off"])
     if stack_probe is not None:
         command.extend(["-S", "-gdb", f"tcp:127.0.0.1:{gdb_port}"])
+    if debugger_port is not None:
+        assert stack_probe is None and 1 <= debugger_port <= 65535
+        command.extend(["-gdb", f"tcp:127.0.0.1:{debugger_port}"])
+
     if efuse is not None:
         command.extend(["-drive", f"file={efuse},if=none,format=raw,id=testefuse",
                         "-global", f"driver=nvram.{model}.efuse,property=drive,value=testefuse"])
@@ -155,15 +159,19 @@ def check_i2c_modules(request, model, *, signed=False):
     requests = [
         (14, b"\x76\x01\x01\xd0"),
         (24, b"\x76"), (24, b"\x77"),
+        (52, b"\x03\x48"), (52, b"\x03\x4b"),
         (26, b"\x3c\x01\x01AB"), (26, b"\x3d\x00\x00"),
     ]
     if signed:
         for operation, payload in requests:
             with check(nrios.DeviceStatus, "signed deployment"):
                 request(operation, payload)
+        with check(nrios.DeviceStatus, "signed deployment"):
+            request(51)
         assert request(13)[4] == 0
         return
-    for operation, payload in ((14, b"\x76\x00\x00"), (24, b"\x75"), (26, b"\x3c\x01\x00\x7f")):
+    assert request(51) == bytes([1, 3, 1, 0x76, 0x77, 3, 2, 0x3c, 0x3d, 5, 3, 0x48, 0x4b, 2])
+    for operation, payload in ((51, b"\0"), (52, b"\x03\x47"), (52, b"\x01\x48"), (14, b"\x76\x00\x00"), (24, b"\x75"), (26, b"\x3c\x01\x00\x7f")):
         with check(nrios.DeviceStatus, "invalid request"):
             request(operation, payload)
     assert request(13)[4] == 0
@@ -230,6 +238,14 @@ def test(qemu, image, model="esp32c3", packages=APPS, *, stack_probe=None):
         flash = Path(directory) / "flash.bin"
         shutil.copyfile(image, flash)
         with boot(qemu, flash, model, stack_probe=stack_probe) as port:
+            assert listed(port) == {}
+            other_arch = flash.with_name("wrong-architecture.nra")
+            body = bytearray((packages / "counter.nra").read_bytes())
+            struct.pack_into("<H", body, 4, 5 if model == "esp32c3" else 1)
+            body[44:48] = nrios.crc(body[:44])
+            other_arch.write_bytes(body)
+            failure = cli(port, "install", other_arch, check=False)
+            assert failure.returncode != 0 and "connected device" in failure.stderr, failure.stderr
             assert listed(port) == {}
             counter = cli(port, "install", packages / "counter.nra")
             signal = cli(port, "install", packages / "signal.nra")

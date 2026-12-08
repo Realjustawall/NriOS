@@ -41,21 +41,21 @@ def boot(qemu, model="esp32", extra=(), *, firmware=None, stack_probe=None, rom_
         try:
             if stack_probe is not None:
                 stack_probe.paint(gdb_port)
-            time.sleep(0.25)
-            if rom_boot:
-                endpoint = SimpleNamespace(port=None, emulator_port=port, timeout=0.5)
-                deadline = time.monotonic() + 10
-                while True:
-                    try:
-                        with nrios.connection(endpoint) as fd:
-                            info = nrios.transact(fd, 1, b"", endpoint.timeout)
-                        if nrios.INFO.unpack(info)[0] != (8 if model == "esp32" else 9):
-                            raise ValueError(f"Expected {model} after ROM boot")
-                        break
-                    except OSError:
-                        if sim.poll() is not None or time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.1)
+            endpoint = SimpleNamespace(port=None, emulator_port=port, timeout=0.5)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    with nrios.connection(endpoint) as fd:
+                        info = nrios.transact(fd, 1, b"", endpoint.timeout)
+                    if nrios.INFO.unpack(info)[0] != (8 if model == "esp32" else 9):
+                        raise ValueError(f"Expected {model} after boot")
+                    break
+                except OSError as error:
+                    if sim.poll() is not None:
+                        raise RuntimeError(f"{model} QEMU exited before the UART handshake (status {sim.returncode})") from error
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
             yield port
             if stack_probe is not None:
                 stack_probe.capture()

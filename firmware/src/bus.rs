@@ -56,7 +56,7 @@ impl Bus {
         )
     }
 
-    fn exchange(&mut self, address: u8, write: &[u8], read: &mut [u8]) -> Result<(), u8> {
+    pub(crate) fn exchange(&mut self, address: u8, write: &[u8], read: &mut [u8]) -> Result<(), u8> {
         if self.driver.is_none()
             && let Some((i2c, sda, scl)) = self.pins.take()
         {

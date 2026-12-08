@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
     println!("cargo:rerun-if-changed=rwtext_hook.x");
     println!("cargo:rerun-if-changed=src/switch.S");
+    println!("cargo:rerun-if-changed=src/p4_clic.S");
     println!("cargo:rustc-link-arg=-Tlinkall.x");
     println!("cargo:rerun-if-env-changed=NRIOS_ED25519_PUBKEY_HEX");
     if std::env::var_os("CARGO_FEATURE_SIGNED_APPS").is_some() {

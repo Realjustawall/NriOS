@@ -193,6 +193,8 @@ def test(args):
     if args.studio:
         with boot(args) as endpoint:
             env = dict(os.environ, NRIOS_TEST_ARCH="6", NRIOS_TEST_PORT=str(endpoint.emulator_port))
+            env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
+            env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "8")
             subprocess.run(
                 ["cargo", "test", "--locked", "--release", "-p", "nrios-studio",
                  "native_studio_secondary_target", "--", "--ignored", "--nocapture"],

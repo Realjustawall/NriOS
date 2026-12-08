@@ -20,11 +20,19 @@ pub enum Error {
     Rollback,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub app_id: u32,
+    pub generation: u32,
+    pub tag: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Record {
     generation: u32,
     length: usize,
     metadata: Option<Metadata>,
+    tag: u32,
     bank: usize,
 }
 
@@ -133,6 +141,7 @@ impl<F: NorFlash> Store<F> {
         &mut self,
         slot: usize,
         bank: usize,
+        identity: bool,
         scratch: &mut [u8; MAX_INSTALL],
     ) -> Result<Option<Record>, Error> {
         let address = self.address(slot, bank);
@@ -149,6 +158,7 @@ impl<F: NorFlash> Store<F> {
         if generation == 0 || length > MAX_INSTALL || !length.is_multiple_of(4) {
             return Ok(None);
         }
+        let mut tag = 0;
         let metadata = if length == 0 {
             if payload_crc != crc32(&[]) {
                 return Ok(None);
@@ -163,7 +173,14 @@ impl<F: NorFlash> Store<F> {
                 return Ok(None);
             }
             match (self.parser)(payload) {
-                Ok(package) => Some(package.metadata),
+                Ok(package) => {
+                    tag = if identity {
+                        package.export_tag()
+                    } else {
+                        payload_crc
+                    };
+                    Some(package.metadata)
+                }
                 Err(_) => return Ok(None),
             }
         };
@@ -171,6 +188,7 @@ impl<F: NorFlash> Store<F> {
             generation,
             length,
             metadata,
+            tag,
             bank,
         }))
     }
@@ -180,13 +198,41 @@ impl<F: NorFlash> Store<F> {
         slot: usize,
         scratch: &mut [u8; MAX_INSTALL],
     ) -> Result<Option<Record>, Error> {
-        let a = self.scan_bank(slot, 0, scratch)?;
-        let b = self.scan_bank(slot, 1, scratch)?;
+        self.current_with_identity(slot, scratch, false)
+    }
+
+    fn current_with_identity(
+        &mut self,
+        slot: usize,
+        scratch: &mut [u8; MAX_INSTALL],
+        identity: bool,
+    ) -> Result<Option<Record>, Error> {
+        let a = self.scan_bank(slot, 0, identity, scratch)?;
+        let b = self.scan_bank(slot, 1, identity, scratch)?;
         match (a, b) {
             (Some(a), Some(b)) if a.generation == b.generation => Err(Error::Conflict),
             (Some(a), Some(b)) => Ok(Some(if a.generation > b.generation { a } else { b })),
             (a, b) => Ok(a.or(b)),
         }
+    }
+
+    pub fn identities(
+        &mut self,
+        scratch: &mut [u8; MAX_INSTALL],
+    ) -> Result<[Option<Identity>; SLOTS], Error> {
+        let mut result = [None; SLOTS];
+        for (slot, entry) in result.iter_mut().enumerate() {
+            *entry = self
+                .current_with_identity(slot, scratch, true)?
+                .and_then(|record| {
+                    record.metadata.map(|metadata| Identity {
+                        app_id: metadata.id,
+                        generation: record.generation,
+                        tag: record.tag,
+                    })
+                });
+        }
+        Ok(result)
     }
 
     pub fn list(
@@ -253,6 +299,65 @@ impl<F: NorFlash> Store<F> {
             }
         }
         Err(Error::Missing)
+    }
+
+    fn find_revision(&mut self, id: u32, scratch: &mut [u8; MAX_INSTALL]) -> Result<(usize, Record, Metadata), Error> {
+        for slot in 0..SLOTS {
+            if let Some(record) = self.current_with_identity(slot, scratch, true)?
+                && let Some(metadata) = record.metadata.filter(|metadata| metadata.id == id)
+            {
+                return Ok((slot, record, metadata));
+            }
+        }
+        Err(Error::Missing)
+    }
+
+    pub fn revision(&mut self, id: u32, scratch: &mut [u8; MAX_INSTALL]) -> Result<(Identity, Metadata), Error> {
+        let (_, record, metadata) = self.find_revision(id, scratch)?;
+        Ok((Identity { app_id: id, generation: record.generation, tag: record.tag }, metadata))
+    }
+
+    /// Development-only operation. None means the requested installed revision is stale.
+    pub fn rename_unsigned(
+        &mut self,
+        expected: Identity,
+        name: &[u8],
+        scratch: &mut [u8; MAX_INSTALL],
+        replacement: &mut [u8; MAX_INSTALL],
+    ) -> Result<Option<Metadata>, Error> {
+        if self.monotonic_versions {
+            return Err(Error::InvalidPackage(package::Error::Signature));
+        }
+        if !(1..=16).contains(&name.len()) || name.iter().all(|byte| *byte == b' ')
+            || !name.iter().all(|byte| (32..=126).contains(byte))
+        {
+            return Err(Error::InvalidPackage(package::Error::Invalid));
+        }
+        let (slot, record, metadata) = self.find_revision(expected.app_id, scratch)?;
+        if record.generation != expected.generation || record.tag != expected.tag {
+            return Ok(None);
+        }
+        let bytes = &mut replacement[..record.length];
+        let address = self.address(slot, record.bank);
+        self.flash.read(address + self.payload_offset, bytes).map_err(|_| Error::Flash)?;
+        let installed = (self.parser)(bytes).map_err(Error::InvalidPackage)?;
+        if installed.metadata != metadata || installed.export_tag() != expected.tag {
+            return Ok(None);
+        }
+        if !bytes.starts_with(b"NRA1") {
+            return Err(Error::InvalidPackage(package::Error::Signature));
+        }
+        let mut next_name = [0; 16];
+        next_name[..name.len()].copy_from_slice(name);
+        if metadata.name == next_name {
+            return Ok(Some(metadata));
+        }
+        bytes[24..40].copy_from_slice(&next_name);
+        let checksum = crc32(&bytes[..44]);
+        bytes[44..48].copy_from_slice(&checksum.to_le_bytes());
+        let next = (self.parser)(bytes).map_err(Error::InvalidPackage)?.metadata;
+        self.commit(slot, Some(record), bytes, scratch)?;
+        Ok(Some(next))
     }
 
     pub fn remove(&mut self, id: u32, scratch: &mut [u8; MAX_INSTALL]) -> Result<(), Error> {
