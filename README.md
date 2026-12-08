@@ -1,6 +1,6 @@
 # NriOS
 
-NriOS is a Rust-first operating system project for independently installed native microcontroller applications, with the NriOS Studio desktop application.
+NriOS is a Rust operating system project for independently installed native microcontroller applications, with the NriOS Studio desktop application.
 
 ## Verified targets
 
